@@ -4,7 +4,7 @@ import logging
 import os
 import threading
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlparse, urlunparse
 
 import boto3
@@ -13,12 +13,21 @@ import httpx
 import auth
 import naming
 from lamport_clock import get_lamport_time
+from resilience import CircuitBreaker, CircuitBreakerOpenError, retry_async
 
 logger = logging.getLogger("rental-service.catalog-client")
+
+TRANSIENT_HTTP_STATUSES = {502, 503, 504}
+DETERMINISTIC_HTTP_STATUSES = {400, 401, 403, 404, 409, 422}
 
 
 class CatalogCommunicationError(Exception):
     """Erro quando a comunicação (SQS ou HTTP) com o catalog-service falha."""
+    pass
+
+
+class _TransientCatalogError(CatalogCommunicationError):
+    """Erro transitório de rede/timeout/5xx elegível para failover, retry e Circuit Breaker."""
     pass
 
 
@@ -42,13 +51,16 @@ class CatalogClient:
     """
 
     def __init__(self, base_url: Optional[str] = None, timeout_seconds: float = 6.0):
-        self.base_url = base_url or os.getenv("CATALOG_SERVICE_URL", f"http://catalog.{naming.INTERNAL_DOMAIN}:8001")
+        primary_url = (base_url or os.getenv("CATALOG_SERVICE_URL", f"http://catalog.{naming.INTERNAL_DOMAIN}:8001")).rstrip("/")
+        self.base_url = primary_url
+        self.target_urls: List[str] = self._build_target_urls(primary_url)
         self.timeout = timeout_seconds
         self.endpoint = os.getenv("SQS_ENDPOINT_URL") or None
         self.region = os.getenv("AWS_REGION", "sa-east-1")
         self.req_queue_name = os.getenv("CATALOG_REQUESTS_QUEUE_NAME", "gamerent_catalog_requests")
         self.resp_queue_name = os.getenv("RENTAL_RESPONSES_QUEUE_NAME", "gamerent_rental_responses")
         self.use_sqs = bool(self.endpoint) or os.getenv("USE_SQS", "").lower() in ("1", "true", "yes")
+        self.circuit_breaker = CircuitBreaker(name="catalog-service")
 
         self.sqs = None
         self.req_queue_url: Optional[str] = None
@@ -70,7 +82,100 @@ class CatalogClient:
             self._worker_thread.start()
             logger.info(f"CatalogClient configurado com Amazon SQS (filas: {self.req_queue_name} -> {self.resp_queue_name})")
         else:
-            logger.info(f"CatalogClient configurado com HTTP RPC para {self.base_url}")
+            logger.info(f"CatalogClient configurado com HTTP RPC para {self.target_urls}")
+
+    @staticmethod
+    def _build_target_urls(primary_url: str) -> List[str]:
+        urls: List[str] = [primary_url.rstrip("/")]
+        raw_fallbacks = os.getenv("CATALOG_FALLBACK_URLS", "")
+        for item in raw_fallbacks.split(","):
+            candidate = item.strip().rstrip("/")
+            if candidate and candidate not in urls:
+                urls.append(candidate)
+        return urls
+
+    @staticmethod
+    def _http_headers(clk: int, include_json: bool = False) -> Dict[str, str]:
+        headers: Dict[str, str] = {"X-Lamport-Clock": str(clk)}
+        if include_json:
+            headers["Content-Type"] = "application/json"
+        if auth.SERVICE_TOKEN:
+            headers["X-Service-Token"] = auth.SERVICE_TOKEN
+        return headers
+
+    async def _execute_with_resilience(
+        self,
+        operation_name: str,
+        call_fn: Callable[[int], Awaitable[Any]],
+    ) -> Any:
+        """
+        Orquestra Circuit Breaker (fail-fast) + Retry com Exponential Backoff & Full Jitter.
+        Erros determinísticos de negócio (404, 409, 401, 403, 422) não disparam retry nem abrem o circuito.
+        """
+        try:
+            self.circuit_breaker.allow_request()
+        except CircuitBreakerOpenError as exc:
+            raise CatalogCommunicationError(str(exc)) from exc
+
+        try:
+            result = await retry_async(
+                call_fn,
+                retryable_exceptions=(_TransientCatalogError,),
+                operation_name=operation_name,
+            )
+            self.circuit_breaker.record_success()
+            return result
+        except _TransientCatalogError as exc:
+            self.circuit_breaker.record_failure(str(exc))
+            raise
+        except (GameConflictError, GameNotFoundError, CatalogCommunicationError):
+            # Erros determinísticos de negócio (409, 404, 401, 403, 422) não indicam falha de disponibilidade
+            raise
+
+    async def _http_request_with_failover(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: Dict[str, str],
+        json_body: Optional[dict] = None,
+    ) -> httpx.Response:
+        """
+        Executa chamada HTTP tentando a URL primária e, em caso de falha transitória
+        (rede/timeout/502/503/504), realiza failover automático pelas URLs em CATALOG_FALLBACK_URLS.
+        """
+        last_error: Optional[str] = None
+        total = len(self.target_urls)
+
+        for idx, base in enumerate(self.target_urls):
+            url = f"{base}{path}"
+            try:
+                await naming.resolve_async(base)
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    response = await client.request(method, url, json=json_body, headers=headers)
+
+                if response.status_code in TRANSIENT_HTTP_STATUSES:
+                    last_error = f"HTTP {response.status_code} em {url}"
+                    if idx + 1 < total:
+                        logger.warning(
+                            f"[FAILOVER] Réplica {url} respondeu {response.status_code}; "
+                            f"acionando failover para {self.target_urls[idx + 1]}"
+                        )
+                        continue
+                    raise _TransientCatalogError(f"Catalog-service indisponível ({last_error})")
+
+                return response
+            except httpx.RequestError as exc:
+                last_error = f"{type(exc).__name__} em {url}: {exc}"
+                if idx + 1 < total:
+                    logger.warning(
+                        f"[FAILOVER] Falha de rede em {url} ({exc}); "
+                        f"acionando failover para {self.target_urls[idx + 1]}"
+                    )
+                    continue
+                raise _TransientCatalogError(f"Não foi possível contatar o catalog-service ({last_error})") from exc
+
+        raise _TransientCatalogError(f"Todas as réplicas do catalog-service falharam ({last_error})")
 
     def _normalize_url(self, queue_url: str) -> str:
         if self.endpoint and "://" in queue_url:
@@ -153,11 +258,11 @@ class CatalogClient:
             )
             resp = await asyncio.wait_for(future, timeout=self.timeout)
         except asyncio.TimeoutError:
-            raise CatalogCommunicationError("Timeout aguardando resposta do catalog-service via Amazon SQS")
+            raise _TransientCatalogError("Timeout aguardando resposta do catalog-service via Amazon SQS")
         except Exception as exc:
             if isinstance(exc, (GameConflictError, GameNotFoundError, CatalogCommunicationError)):
                 raise
-            raise CatalogCommunicationError(f"Falha de mensageria SQS com catalog-service: {exc}")
+            raise _TransientCatalogError(f"Falha de mensageria SQS com catalog-service: {exc}")
         finally:
             with self._lock:
                 self._pending.pop(corr_id, None)
@@ -172,6 +277,8 @@ class CatalogClient:
             raise GameConflictError(resp.get("detail", "Jogo indisponível ou já reservado."), lamport_clock=resp.get("lamport_clock"))
         elif status_code == 404:
             raise GameNotFoundError(resp.get("detail", "Jogo com ID informado não encontrado no catálogo."))
+        elif status_code in TRANSIENT_HTTP_STATUSES:
+            raise _TransientCatalogError(resp.get("detail", f"Erro transitório no catalog-service: status {status_code}"))
         else:
             raise CatalogCommunicationError(resp.get("detail", f"Erro no catalog-service: status {status_code}"))
 
@@ -183,32 +290,33 @@ class CatalogClient:
         renter_email: Optional[str] = None,
         lamport_clock: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Reserva atômica de exemplar via SQS ou HTTP com propagação de Lamport."""
+        """Reserva atômica de exemplar via SQS ou HTTP com propagação de Lamport, Retry, Failover e Circuit Breaker."""
         clk = lamport_clock if lamport_clock is not None else get_lamport_time()
         if self.use_sqs:
             logger.info(f"Disparando reserva atômica via SQS: Jogo={game_id}, Rental={rental_id}, Clock={clk}")
-            return await self._send_and_wait("reserve", {
-                "game_id": game_id,
-                "rental_id": rental_id,
-                "renter_name": renter_name,
-                "renter_email": renter_email,
-                "lamport_clock": clk,
-            })
+            return await self._execute_with_resilience(
+                f"sqs:reserve:{game_id}",
+                lambda _attempt: self._send_and_wait("reserve", {
+                    "game_id": game_id,
+                    "rental_id": rental_id,
+                    "renter_name": renter_name,
+                    "renter_email": renter_email,
+                    "lamport_clock": clk,
+                }),
+            )
 
-        url = f"{self.base_url}/games/{game_id}/reserve"
-        await naming.resolve_async(self.base_url)
-        headers = {"Content-Type": "application/json", "X-Lamport-Clock": str(clk)}
+        path = f"/games/{game_id}/reserve"
+        headers = self._http_headers(clk, include_json=True)
         payload = {
             "rental_id": rental_id,
             "renter_name": renter_name,
             "renter_email": renter_email,
             "lamport_clock": clk,
         }
-        logger.info(f"Disparando reserva atômica S2S: POST {url} (Rental={rental_id}, Clock={clk})")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, json=payload, headers=headers)
 
+        async def _call(_attempt: int) -> Dict[str, Any]:
+            logger.info(f"Disparando reserva atômica S2S: POST {path} (Rental={rental_id}, Clock={clk})")
+            response = await self._http_request_with_failover("POST", path, headers=headers, json_body=payload)
             if response.status_code == 200:
                 data = response.json()
                 resp_clock = response.headers.get("X-Lamport-Clock")
@@ -229,11 +337,8 @@ class CatalogClient:
             else:
                 logger.error(f"Catalog-service retornou status inesperado {response.status_code}: {response.text}")
                 raise CatalogCommunicationError(f"Erro inesperado no catálogo: status {response.status_code}")
-        except (GameConflictError, GameNotFoundError):
-            raise
-        except httpx.RequestError as exc:
-            logger.error(f"Falha de rede na reserva atômica em {url}: {exc}")
-            raise CatalogCommunicationError(f"Não foi possível contatar o catalog-service ({exc})")
+
+        return await self._execute_with_resilience(f"http:reserve:{game_id}", _call)
 
     async def release_game(
         self,
@@ -241,25 +346,26 @@ class CatalogClient:
         rental_id: Optional[str] = None,
         lamport_clock: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Liberação atômica de exemplar via SQS ou HTTP com propagação de Lamport."""
+        """Liberação atômica de exemplar via SQS ou HTTP com propagação de Lamport, Retry, Failover e Circuit Breaker."""
         clk = lamport_clock if lamport_clock is not None else get_lamport_time()
         if self.use_sqs:
             logger.info(f"Disparando liberação atômica via SQS: Jogo={game_id}, Rental={rental_id}, Clock={clk}")
-            return await self._send_and_wait("release", {
-                "game_id": game_id,
-                "rental_id": rental_id,
-                "lamport_clock": clk,
-            })
+            return await self._execute_with_resilience(
+                f"sqs:release:{game_id}",
+                lambda _attempt: self._send_and_wait("release", {
+                    "game_id": game_id,
+                    "rental_id": rental_id,
+                    "lamport_clock": clk,
+                }),
+            )
 
-        url = f"{self.base_url}/games/{game_id}/release"
-        await naming.resolve_async(self.base_url)
-        headers = {"Content-Type": "application/json", "X-Lamport-Clock": str(clk)}
+        path = f"/games/{game_id}/release"
+        headers = self._http_headers(clk, include_json=True)
         payload = {"rental_id": rental_id, "lamport_clock": clk} if rental_id else {"lamport_clock": clk}
-        logger.info(f"Disparando liberação atômica S2S: POST {url} (Game={game_id}, Clock={clk})")
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, json=payload, headers=headers)
 
+        async def _call(_attempt: int) -> Dict[str, Any]:
+            logger.info(f"Disparando liberação atômica S2S: POST {path} (Game={game_id}, Clock={clk})")
+            response = await self._http_request_with_failover("POST", path, headers=headers, json_body=payload)
             if response.status_code == 200:
                 data = response.json()
                 resp_clock = response.headers.get("X-Lamport-Clock")
@@ -277,27 +383,26 @@ class CatalogClient:
                 raise GameNotFoundError(f"Jogo {game_id} não encontrado no catálogo para liberação.")
             else:
                 raise CatalogCommunicationError(f"Erro ao liberar jogo no catálogo: {response.status_code}")
-        except (GameConflictError, GameNotFoundError):
-            raise
-        except httpx.RequestError as exc:
-            logger.error(f"Falha de rede na liberação em {url}: {exc}")
-            raise CatalogCommunicationError(f"Não foi possível contatar o catalog-service ({exc})")
+
+        return await self._execute_with_resilience(f"http:release:{game_id}", _call)
 
     async def get_game(self, game_id: int, lamport_clock: Optional[int] = None) -> Dict[str, Any]:
-        """Consulta dados de jogo via SQS ou HTTP com propagação de Lamport."""
+        """Consulta dados de jogo via SQS ou HTTP com propagação de Lamport, Retry, Failover e Circuit Breaker."""
         clk = lamport_clock if lamport_clock is not None else get_lamport_time()
         if self.use_sqs:
-            return await self._send_and_wait("get_game", {
-                "game_id": game_id,
-                "lamport_clock": clk,
-            })
+            return await self._execute_with_resilience(
+                f"sqs:get_game:{game_id}",
+                lambda _attempt: self._send_and_wait("get_game", {
+                    "game_id": game_id,
+                    "lamport_clock": clk,
+                }),
+            )
 
-        url = f"{self.base_url}/games/{game_id}"
-        await naming.resolve_async(self.base_url)
-        headers = {"X-Lamport-Clock": str(clk)}
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(url, headers=headers)
+        path = f"/games/{game_id}"
+        headers = self._http_headers(clk, include_json=False)
+
+        async def _call(_attempt: int) -> Dict[str, Any]:
+            response = await self._http_request_with_failover("GET", path, headers=headers)
             if response.status_code == 200:
                 data = response.json()
                 resp_clock = response.headers.get("X-Lamport-Clock")
@@ -308,10 +413,8 @@ class CatalogClient:
                 raise GameNotFoundError(f"Jogo {game_id} não encontrado no catálogo.")
             else:
                 raise CatalogCommunicationError(f"Erro ao consultar catálogo: {response.status_code}")
-        except GameNotFoundError:
-            raise
-        except httpx.RequestError as exc:
-            raise CatalogCommunicationError(f"Erro de comunicação ao consultar catálogo: {exc}")
+
+        return await self._execute_with_resilience(f"http:get_game:{game_id}", _call)
 
     async def set_game_status(self, game_id: int, new_status: str, lamport_clock: Optional[int] = None) -> bool:
         """
