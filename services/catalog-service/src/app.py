@@ -691,16 +691,100 @@ def _normalize_sqs_url(queue_url: str, endpoint: Optional[str]) -> str:
     return queue_url
 
 
-def _get_or_create_sqs_queue(sqs, name: str, endpoint: Optional[str]) -> str:
+SQS_DETERMINISTIC_STATUSES = {200, 400, 403, 404, 409}
+
+
+def _get_or_create_sqs_queue(sqs, name: str, endpoint: Optional[str], attributes: Optional[dict] = None) -> str:
     try:
         url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
     except Exception:
         try:
-            url = sqs.create_queue(QueueName=name)["QueueUrl"]
+            kwargs = {"QueueName": name}
+            if attributes:
+                kwargs["Attributes"] = attributes
+            url = sqs.create_queue(**kwargs)["QueueUrl"]
         except Exception:
             # Corrida entre processos: outra instância pode ter criado a fila neste instante
             url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
     return _normalize_sqs_url(url, endpoint)
+
+
+def _ensure_sqs_queue_with_dlq(
+    sqs,
+    req_queue_name: str,
+    endpoint: Optional[str],
+    dlq_name: Optional[str] = None,
+    max_receive_count: Optional[int] = None,
+) -> tuple[str, str]:
+    """
+    Provisiona a Dead-Letter Queue (gamerent_catalog_dlq) e vincula a RedrivePolicy
+    na fila principal de requisições do catálogo (compatível com ElasticMQ e Amazon SQS).
+    """
+    import json
+
+    dlq_queue_name = dlq_name or os.getenv("CATALOG_DLQ_NAME", "gamerent_catalog_dlq")
+    max_receives = max_receive_count or int(os.getenv("SQS_MAX_RECEIVE_COUNT", "3"))
+
+    dlq_url = _get_or_create_sqs_queue(sqs, dlq_queue_name, endpoint)
+    dlq_attrs = sqs.get_queue_attributes(QueueUrl=dlq_url, AttributeNames=["QueueArn"]).get("Attributes", {})
+    dlq_arn = dlq_attrs.get("QueueArn")
+
+    redrive_policy = (
+        json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": str(max_receives)})
+        if dlq_arn
+        else None
+    )
+    req_attrs = {"RedrivePolicy": redrive_policy} if redrive_policy else None
+    req_url = _get_or_create_sqs_queue(sqs, req_queue_name, endpoint, attributes=req_attrs)
+
+    if redrive_policy:
+        try:
+            sqs.set_queue_attributes(QueueUrl=req_url, Attributes={"RedrivePolicy": redrive_policy})
+            logger.info(
+                f"[SQS_DLQ] RedrivePolicy configurada na fila '{req_queue_name}' -> "
+                f"DLQ '{dlq_queue_name}' (maxReceiveCount={max_receives})"
+            )
+        except Exception as exc:
+            logger.warning(f"[SQS_DLQ] Não foi possível aplicar RedrivePolicy em '{req_queue_name}': {exc}")
+
+    return req_url, dlq_url
+
+
+def get_sqs_queue_metrics(sqs=None) -> dict:
+    """
+    Consulta atributos ApproximateNumberOfMessages e ApproximateNumberOfMessagesNotVisible
+    da fila principal e da DLQ do catálogo para exibição em /metrics e /admin.
+    """
+    endpoint = os.getenv("SQS_ENDPOINT_URL") or None
+    use_sqs = bool(endpoint) or os.getenv("USE_SQS", "").lower() in ("1", "true", "yes")
+    if sqs is None and not use_sqs:
+        return {"enabled": False, "queues": {}}
+
+    req_queue_name = os.getenv("CATALOG_REQUESTS_QUEUE_NAME", "gamerent_catalog_requests")
+    dlq_queue_name = os.getenv("CATALOG_DLQ_NAME", "gamerent_catalog_dlq")
+    result = {"enabled": True, "queues": {}}
+    try:
+        client = sqs or _get_sqs_client()
+        for label, qname in (("requests", req_queue_name), ("dlq", dlq_queue_name)):
+            try:
+                qurl = _normalize_sqs_url(client.get_queue_url(QueueName=qname)["QueueUrl"], endpoint)
+                attrs = client.get_queue_attributes(
+                    QueueUrl=qurl,
+                    AttributeNames=[
+                        "ApproximateNumberOfMessages",
+                        "ApproximateNumberOfMessagesNotVisible",
+                    ],
+                ).get("Attributes", {})
+                result["queues"][label] = {
+                    "name": qname,
+                    "approximate_messages": int(attrs.get("ApproximateNumberOfMessages", 0)),
+                    "approximate_messages_not_visible": int(attrs.get("ApproximateNumberOfMessagesNotVisible", 0)),
+                }
+            except Exception as exc:
+                result["queues"][label] = {"name": qname, "error": str(exc)}
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
 
 
 def _sqs_worker():
