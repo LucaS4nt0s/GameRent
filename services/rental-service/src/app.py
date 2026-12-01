@@ -169,6 +169,8 @@ def health_check(
         "instance_id": INSTANCE_ID,
         "total_rentals": len(RENTALS_DB),
         "target_catalog_url": catalog_client.base_url,
+        "catalog_target_urls": catalog_client.target_urls,
+        "circuit_breaker": catalog_client.circuit_breaker.snapshot(),
         "lamport_clock": clock
     }
 
@@ -204,6 +206,7 @@ def get_discovery(
         lamport_clock=clock,
         dynamodb=_get_dynamodb_status(),
         timestamp=datetime.now(timezone.utc).isoformat(),
+        circuit_breaker=catalog_client.circuit_breaker.snapshot(),
         **extras,
     )
 
