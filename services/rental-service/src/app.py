@@ -5,8 +5,9 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from models import (
     DiscoveryResponse,
@@ -22,10 +23,12 @@ from catalog_client import (
     CatalogCommunicationError,
     GameConflictError,
     GameNotFoundError,
+    SelfRentalError,
 )
 import naming
 import auth
 from lamport_clock import LamportClock, clock as lamport_clock, get_lamport_time, tick_lamport
+from security_validators import SafeStr
 
 # Configuração de Logs
 logging.basicConfig(
@@ -45,13 +48,30 @@ def _log_safe(value) -> str:
     return str(value).translate(_CONTROL_CHARS)
 
 
+PRODUCTION_AWS = (
+    os.getenv("PRODUCTION_AWS", "").lower() in ("1", "true", "yes")
+    or (
+        os.getenv("USE_DYNAMODB", "").lower() in ("1", "true", "yes")
+        and not os.getenv("DYNAMODB_ENDPOINT_URL")
+    )
+)
+
 app = FastAPI(
     title="GameRent — Rental Service",
     description="Microsserviço de Orquestração de Reservas e Locação com Comunicação Inter-Serviços.",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url=None if PRODUCTION_AWS else "/docs",
+    redoc_url=None if PRODUCTION_AWS else "/redoc",
+    openapi_url=None if PRODUCTION_AWS else "/openapi.json",
 )
 
 app.add_middleware(CORSMiddleware, **auth.cors_settings())
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(_request, exc: Exception):
+    logger.exception("Erro interno não tratado no rental-service: %s", exc)
+    return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"detail": "Erro interno no servidor."})
 
 SERVICE_NAME = "rental-service"
 INSTANCE_ID = naming.instance_id()
@@ -226,6 +246,7 @@ async def create_rental(
     incoming_clock = x_lamport_clock if x_lamport_clock is not None else payload.lamport_clock
     clock = tick_lamport(incoming_clock)
     rental_id = str(uuid.uuid4())
+    renter_id = user.sub if (user is not None and not user.is_admin) else None
     logger.info(f"[LAMPORT={clock}] Solicitação de aluguel: Jogo {payload.game_id} por {_log_safe(payload.renter_name)} (Rental={rental_id})")
 
     # Chamada atômica de reserva com propagação de Lamport
@@ -235,7 +256,17 @@ async def create_rental(
             rental_id=rental_id,
             renter_name=payload.renter_name,
             renter_email=payload.renter_email,
-            lamport_clock=clock
+            lamport_clock=clock,
+            renter_id=renter_id,
+        )
+    except SelfRentalError as exc:
+        if getattr(exc, "lamport_clock", None) is not None:
+            clock = tick_lamport(exc.lamport_clock)
+        logger.warning(f"[LAMPORT={clock}] Auto-aluguel bloqueado (403 Forbidden): {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+            headers={"X-Lamport-Clock": str(clock)}
         )
     except GameConflictError as exc:
         if getattr(exc, "lamport_clock", None) is not None:
@@ -253,9 +284,10 @@ async def create_rental(
             headers={"X-Lamport-Clock": str(clock)}
         )
     except CatalogCommunicationError as exc:
+        logger.error(f"[LAMPORT={clock}] Falha de comunicação inter-serviços na reserva: {exc}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Falha de comunicação inter-serviços: {exc}",
+            detail="Serviço de catálogo temporariamente indisponível.",
             headers={"X-Lamport-Clock": str(clock)}
         )
 
@@ -301,7 +333,7 @@ async def create_rental(
             logger.critical(f"Falha catastrófica ao tentar compensar reserva do jogo {payload.game_id}: {rollback_err}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Erro interno ao registrar locação. A reserva do exemplar foi cancelada: {exc}",
+            detail="Erro interno ao registrar locação. A reserva do exemplar foi cancelada.",
             headers={"X-Lamport-Clock": str(clock)}
         )
 
@@ -312,8 +344,8 @@ async def create_rental(
 @app.get("/rentals", response_model=List[RentalResponse], tags=["Locações"])
 def list_rentals(
     response: Response,
-    renter_email: Optional[str] = Query(None, description="FB-02: Filtra locações pelo e-mail do locatário (Painel 'Meus Aluguéis')"),
-    game_id: Optional[int] = Query(None, description="FB-02: Filtra histórico de locações pelo ID do jogo (Visão do Locador)"),
+    renter_email: Optional[SafeStr] = Query(None, max_length=254, description="FB-02: Filtra locações pelo e-mail do locatário (Painel 'Meus Aluguéis')"),
+    game_id: Optional[int] = Query(None, gt=0, description="FB-02: Filtra histórico de locações pelo ID do jogo (Visão do Locador)"),
     status: Optional[RentalStatus] = Query(None, description="Filtra por status da locação (CONFIRMED, COMPLETED, CANCELLED)"),
     x_lamport_clock: Optional[int] = Header(default=None),
     user: Optional[auth.User] = Depends(auth.require_user),
@@ -342,7 +374,10 @@ def _ensure_owner(rental: dict, user: Optional[auth.User]) -> None:
 
 
 @app.get("/rentals/{rental_id}", response_model=RentalResponse, tags=["Locações"])
-def get_rental(rental_id: str, user: Optional[auth.User] = Depends(auth.require_user)):
+def get_rental(
+    rental_id: SafeStr = Path(..., min_length=1, max_length=128),
+    user: Optional[auth.User] = Depends(auth.require_user),
+):
     """Consulta detalhes de uma locação específica."""
     if rental_id not in RENTALS_DB:
         if repository.connected:
@@ -364,8 +399,8 @@ def get_rental(rental_id: str, user: Optional[auth.User] = Depends(auth.require_
 
 @app.post("/rentals/{rental_id}/return", response_model=RentalResponse, tags=["Locações"])
 async def return_rental(
-    rental_id: str,
     response: Response,
+    rental_id: SafeStr = Path(..., min_length=1, max_length=128),
     x_lamport_clock: Optional[int] = Header(default=None),
     user: Optional[auth.User] = Depends(auth.require_user),
 ):
@@ -423,7 +458,7 @@ async def return_rental(
         logger.error(f"Erro ao liberar jogo {rental['game_id']} no catálogo: {exc}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Não foi possível liberar o jogo no catálogo: {exc}",
+            detail="Serviço de catálogo temporariamente indisponível.",
             headers={"X-Lamport-Clock": str(clock)}
         )
 

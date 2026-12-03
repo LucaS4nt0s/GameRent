@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from models import (
     ConsistencyMode,
@@ -27,6 +28,7 @@ from geo_utils import calculate_haversine_distance
 import naming
 import auth
 from lamport_clock import LamportClock, clock as lamport_clock, get_lamport_time, tick_lamport
+from security_validators import SafeStr
 
 SERVICE_NAME = "catalog-service"
 NODE_URN = naming.node_urn(SERVICE_NAME)
@@ -51,13 +53,30 @@ def _log_safe(value) -> str:
     return str(value).translate(_CONTROL_CHARS)
 
 
+PRODUCTION_AWS = (
+    os.getenv("PRODUCTION_AWS", "").lower() in ("1", "true", "yes")
+    or (
+        os.getenv("USE_DYNAMODB", "").lower() in ("1", "true", "yes")
+        and not os.getenv("DYNAMODB_ENDPOINT_URL")
+    )
+)
+
 app = FastAPI(
     title="GameRent — Catalog Service",
     description="Microsserviço de Catálogo e Cálculo de Proximidade Relativa de Jogos de Tabuleiro.",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url=None if PRODUCTION_AWS else "/docs",
+    redoc_url=None if PRODUCTION_AWS else "/redoc",
+    openapi_url=None if PRODUCTION_AWS else "/openapi.json",
 )
 
 app.add_middleware(CORSMiddleware, **auth.cors_settings())
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(_request, exc: Exception):
+    logger.exception("Erro interno não tratado no catalog-service: %s", exc)
+    return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"detail": "Erro interno no servidor."})
 
 # ponytail: lock em memória por processo; migrar para DynamoDB ConditionalExpression em multi-réplica
 _lock = threading.Lock()
@@ -129,10 +148,6 @@ ADMIN_TOKEN = os.getenv("ADMIN_TOKEN") or None
 # Na AWS o DynamoDB é gerenciado e DYNAMODB_ENDPOINT_URL fica vazio; no ambiente local
 # o endpoint aponta para o dynamodb-local. Sem ADMIN_TOKEN, liberação forçada só é
 # permitida no desenvolvimento local.
-PRODUCTION_AWS = (
-    os.getenv("USE_DYNAMODB", "").lower() in ("1", "true", "yes")
-    and not os.getenv("DYNAMODB_ENDPOINT_URL")
-)
 if ADMIN_TOKEN is None:
     if PRODUCTION_AWS:
         logger.error("ADMIN_TOKEN não definido: liberação forçada (force=true) DESABILITADA na AWS.")
@@ -321,9 +336,10 @@ def create_game(
                     break
                 except Exception as exc:
                     if not is_conditional_failure(exc):
+                        logger.error(f"Falha ao persistir o jogo no DynamoDB: {exc}")
                         raise HTTPException(
                             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                            detail=f"Falha ao persistir o jogo no DynamoDB: {exc}",
+                            detail="Serviço de persistência temporariamente indisponível.",
                         )
             if game is None:
                 raise HTTPException(
@@ -339,8 +355,8 @@ def create_game(
 def list_games(
     response: Response,
     status_filter: Optional[GameStatus] = None,
-    category: Optional[str] = None,
-    owner_id: Optional[str] = None,
+    category: Optional[SafeStr] = Query(None, max_length=50),
+    owner_id: Optional[SafeStr] = Query(None, max_length=128),
     consistency: ConsistencyMode = "strong",
 ):
     """FA-02: Lista jogos com filtros opcionais e seletor de consistência, omitindo coordenadas de GPS."""
@@ -360,8 +376,8 @@ def list_nearby_games(
     lon: float = Query(..., ge=-180.0, le=180.0, description="Longitude do locatário"),
     max_km: float = Query(10.0, gt=0, description="Raio máximo de busca em km"),
     status_filter: Optional[GameStatus] = None,
-    category: Optional[str] = None,
-    owner_id: Optional[str] = None,
+    category: Optional[SafeStr] = Query(None, max_length=50),
+    owner_id: Optional[SafeStr] = Query(None, max_length=128),
     consistency: ConsistencyMode = "strong",
 ):
     """FA-02: Calcula a distância Haversine em memória sem expor as coordenadas reais do locador."""
@@ -445,9 +461,10 @@ def _core_update_status(
                         "detail": f"O jogo '{game.title}' foi alterado por outra operação; atualize e tente novamente.",
                         "lamport_clock": clock,
                     }
+                logger.error(f"Falha ao persistir o status no DynamoDB: {exc}")
                 return {
                     "status": 503,
-                    "detail": f"Falha ao persistir o status no DynamoDB: {exc}",
+                    "detail": "Serviço de persistência temporariamente indisponível.",
                     "lamport_clock": clock,
                 }
     return {"status": 200, "data": GamePublicResponse(**game.model_dump(), served_by_node=NODE_URN).model_dump(), "lamport_clock": clock}
@@ -474,12 +491,30 @@ def update_game_status(
     return res["data"]
 
 
-def _core_reserve(game_id: int, rental_id: str, renter_name: str, clock: int) -> dict:
+def _core_reserve(
+    game_id: int,
+    rental_id: str,
+    renter_name: str,
+    clock: int,
+    renter_id: Optional[str] = None,
+    renter_email: Optional[str] = None,
+) -> dict:
     with _lock:
         game = _get_game_for_mutation(game_id)
         if game is None:
             logger.warning(f"Jogo ID={game_id} não encontrado para reserva.")
             return {"status": 404, "detail": f"Jogo com ID {game_id} não encontrado no catálogo.", "lamport_clock": clock}
+
+        if (renter_id and game.owner_id == renter_id) or (
+            renter_email and game.owner_id.strip().lower() == renter_email.strip().lower()
+        ):
+            logger.warning(f"[LAMPORT={clock}] Auto-aluguel bloqueado (403) no jogo ID={game_id} para owner={_log_safe(game.owner_id)}")
+            return {
+                "status": 403,
+                "error_code": "SELF_RENTAL",
+                "detail": "Você não pode alugar um jogo anunciado por você mesmo.",
+                "lamport_clock": clock,
+            }
 
         # Idempotência: se já estiver RENTED para o mesmo rental_id, confirma sem erro
         if game.status == GameStatus.RENTED and game.current_rental_id == rental_id:
@@ -527,7 +562,7 @@ def _core_reserve(game_id: int, rental_id: str, renter_name: str, clock: int) ->
                 logger.warning(f"[LAMPORT={clock}] DynamoDB ConditionalCheckFailedException para jogo ID={game_id}")
                 return {"status": 409, "detail": f"Conflito de concorrência: o jogo '{game.title}' acabou de ser reservado por outro locatário.", "lamport_clock": clock}
             logger.warning(f"Erro ao persistir reserva no DynamoDB: {exc}")
-            return {"status": 503, "detail": f"Falha ao persistir a reserva no DynamoDB: {exc}", "lamport_clock": clock}
+            return {"status": 503, "detail": "Serviço de persistência temporariamente indisponível.", "lamport_clock": clock}
 
     if table is not None:
         # Não reescrever o item de forma incondicional: a reserva já foi aplicada pelo
@@ -558,7 +593,14 @@ def reserve_game(
     clock = tick_lamport(incoming_clock)
     response.headers["X-Lamport-Clock"] = str(clock)
     logger.info(f"[LAMPORT={clock}] Tentativa de reserva atômica para o jogo ID={game_id} (Rental={_log_safe(payload.rental_id)}, Locatário={_log_safe(payload.renter_name)})")
-    res = _core_reserve(game_id, payload.rental_id, payload.renter_name, clock)
+    res = _core_reserve(
+        game_id,
+        payload.rental_id,
+        payload.renter_name,
+        clock,
+        renter_id=payload.renter_id,
+        renter_email=payload.renter_email,
+    )
     if res["status"] != 200:
         raise HTTPException(
             status_code=res["status"],
@@ -624,7 +666,7 @@ def _core_release(game_id: int, rental_id: Optional[str], is_forced: bool, clock
                     "lamport_clock": clock,
                 }
             logger.warning(f"Erro ao persistir liberação no DynamoDB: {exc}")
-            return {"status": 503, "detail": f"Falha ao persistir a liberação no DynamoDB: {exc}", "lamport_clock": clock}
+            return {"status": 503, "detail": "Serviço de persistência temporariamente indisponível.", "lamport_clock": clock}
         game = _get_game_for_mutation(game_id) or game
 
     logger.info(f"[LAMPORT={clock}] Jogo ID={game_id} liberado com sucesso para AVAILABLE.")
@@ -748,7 +790,14 @@ def _sqs_worker():
                         # HTTP). Via SQS não existe esse contexto, então negar evita escalada de privilégio.
                         res = {"status": 403, "detail": "Atualização de status não é permitida via SQS; use o endpoint HTTP autenticado.", "lamport_clock": clock}
                     elif action == "reserve":
-                        res = _core_reserve(payload["game_id"], payload["rental_id"], payload["renter_name"], clock)
+                        res = _core_reserve(
+                            payload["game_id"],
+                            payload["rental_id"],
+                            payload["renter_name"],
+                            clock,
+                            renter_id=payload.get("renter_id"),
+                            renter_email=payload.get("renter_email"),
+                        )
                     elif action == "release":
                         if payload.get("force"):
                             # A liberação forçada ignora a locação ativa e não deve ser aceita

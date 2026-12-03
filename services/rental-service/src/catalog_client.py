@@ -35,6 +35,13 @@ class GameConflictError(Exception):
         self.lamport_clock = lamport_clock
 
 
+class SelfRentalError(Exception):
+    """Erro quando o locador tenta alugar o próprio anúncio (403 Forbidden)."""
+    def __init__(self, message: str, lamport_clock: Optional[int] = None):
+        super().__init__(message)
+        self.lamport_clock = lamport_clock
+
+
 class CatalogClient:
     """
     Cliente de mensageria assíncrona (Amazon SQS) e RPC HTTP responsável
@@ -170,10 +177,24 @@ class CatalogClient:
             return data
         elif status_code == 409:
             raise GameConflictError(resp.get("detail", "Jogo indisponível ou já reservado."), lamport_clock=resp.get("lamport_clock"))
+        elif status_code == 403:
+            detail = resp.get("detail", "Operação negada pelo catalog-service.")
+            if resp.get("error_code") == "SELF_RENTAL" or "alugar" in detail.lower():
+                raise SelfRentalError(detail, lamport_clock=resp.get("lamport_clock"))
+            raise CatalogCommunicationError(detail)
         elif status_code == 404:
             raise GameNotFoundError(resp.get("detail", "Jogo com ID informado não encontrado no catálogo."))
         else:
             raise CatalogCommunicationError(resp.get("detail", f"Erro no catalog-service: status {status_code}"))
+
+    @staticmethod
+    def _s2s_headers(clk: int, json_body: bool = True) -> Dict[str, str]:
+        headers = {"X-Lamport-Clock": str(clk)}
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        if auth.SERVICE_TOKEN:
+            headers["X-Service-Token"] = auth.SERVICE_TOKEN
+        return headers
 
     async def reserve_game(
         self,
@@ -182,28 +203,24 @@ class CatalogClient:
         renter_name: str,
         renter_email: Optional[str] = None,
         lamport_clock: Optional[int] = None,
+        renter_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Reserva atômica de exemplar via SQS ou HTTP com propagação de Lamport."""
         clk = lamport_clock if lamport_clock is not None else get_lamport_time()
-        if self.use_sqs:
-            logger.info(f"Disparando reserva atômica via SQS: Jogo={game_id}, Rental={rental_id}, Clock={clk}")
-            return await self._send_and_wait("reserve", {
-                "game_id": game_id,
-                "rental_id": rental_id,
-                "renter_name": renter_name,
-                "renter_email": renter_email,
-                "lamport_clock": clk,
-            })
-
-        url = f"{self.base_url}/games/{game_id}/reserve"
-        await naming.resolve_async(self.base_url)
-        headers = {"Content-Type": "application/json", "X-Lamport-Clock": str(clk)}
         payload = {
             "rental_id": rental_id,
             "renter_name": renter_name,
             "renter_email": renter_email,
+            "renter_id": renter_id,
             "lamport_clock": clk,
         }
+        if self.use_sqs:
+            logger.info(f"Disparando reserva atômica via SQS: Jogo={game_id}, Rental={rental_id}, Clock={clk}")
+            return await self._send_and_wait("reserve", {"game_id": game_id, **payload})
+
+        url = f"{self.base_url}/games/{game_id}/reserve"
+        await naming.resolve_async(self.base_url)
+        headers = self._s2s_headers(clk)
         logger.info(f"Disparando reserva atômica S2S: POST {url} (Rental={rental_id}, Clock={clk})")
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -222,6 +239,13 @@ class CatalogClient:
                 clk_resp = int(resp_clock) if resp_clock and resp_clock.isdigit() else None
                 logger.warning(f"Conflito 409 reportado pelo catálogo para jogo {game_id}: {err_detail}")
                 raise GameConflictError(err_detail, lamport_clock=clk_resp)
+            elif response.status_code == 403:
+                err_detail = response.json().get("detail", "Operação negada pelo catalog-service.")
+                resp_clock = response.headers.get("X-Lamport-Clock")
+                clk_resp = int(resp_clock) if resp_clock and resp_clock.isdigit() else None
+                if "alugar" in err_detail.lower():
+                    raise SelfRentalError(err_detail, lamport_clock=clk_resp)
+                raise CatalogCommunicationError("Erro inesperado no catálogo: status 403")
             elif response.status_code == 404:
                 err_detail = response.json().get("detail", f"Jogo com ID {game_id} não encontrado.")
                 logger.warning(f"Jogo {game_id} não encontrado no catálogo: 404 Not Found")
@@ -229,7 +253,7 @@ class CatalogClient:
             else:
                 logger.error(f"Catalog-service retornou status inesperado {response.status_code}: {response.text}")
                 raise CatalogCommunicationError(f"Erro inesperado no catálogo: status {response.status_code}")
-        except (GameConflictError, GameNotFoundError):
+        except (GameConflictError, GameNotFoundError, SelfRentalError):
             raise
         except httpx.RequestError as exc:
             logger.error(f"Falha de rede na reserva atômica em {url}: {exc}")
@@ -253,7 +277,7 @@ class CatalogClient:
 
         url = f"{self.base_url}/games/{game_id}/release"
         await naming.resolve_async(self.base_url)
-        headers = {"Content-Type": "application/json", "X-Lamport-Clock": str(clk)}
+        headers = self._s2s_headers(clk)
         payload = {"rental_id": rental_id, "lamport_clock": clk} if rental_id else {"lamport_clock": clk}
         logger.info(f"Disparando liberação atômica S2S: POST {url} (Game={game_id}, Clock={clk})")
         try:
@@ -294,7 +318,7 @@ class CatalogClient:
 
         url = f"{self.base_url}/games/{game_id}"
         await naming.resolve_async(self.base_url)
-        headers = {"X-Lamport-Clock": str(clk)}
+        headers = self._s2s_headers(clk, json_body=False)
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.get(url, headers=headers)
@@ -330,7 +354,7 @@ class CatalogClient:
 
         url = f"{self.base_url}/games/{game_id}/status"
         await naming.resolve_async(self.base_url)
-        headers = {"X-Lamport-Clock": str(clk)}
+        headers = self._s2s_headers(clk)
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.patch(url, json={"status": new_status}, headers=headers)
