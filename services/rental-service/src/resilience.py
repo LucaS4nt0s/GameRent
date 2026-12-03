@@ -261,10 +261,20 @@ async def retry_async(
         except retryable_exceptions as exc:
             last_exc = exc
             if attempt >= attempts:
+                try:
+                    import observability
+                    observability.metrics.record_retry_exhausted()
+                except Exception:
+                    pass
                 logger.error(
                     f"[RETRY] [{operation_name}] Esgotadas todas as {attempts} tentativas: {exc}"
                 )
                 raise
+            try:
+                import observability
+                observability.metrics.record_retry()
+            except Exception:
+                pass
             delay_s = compute_backoff_delay_s(
                 attempt,
                 base_delay_ms=base_delay_ms,

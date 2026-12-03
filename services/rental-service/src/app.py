@@ -25,6 +25,7 @@ from catalog_client import (
 )
 import naming
 import auth
+import observability
 from lamport_clock import LamportClock, clock as lamport_clock, get_lamport_time, tick_lamport
 
 # Configuração de Logs
@@ -52,6 +53,11 @@ app = FastAPI(
 )
 
 app.add_middleware(CORSMiddleware, **auth.cors_settings())
+app.add_middleware(
+    observability.ObservabilityMiddleware,
+    get_lamport_fn=get_lamport_time,
+    service_name="rental-service",
+)
 
 SERVICE_NAME = "rental-service"
 INSTANCE_ID = naming.instance_id()
@@ -172,6 +178,32 @@ def health_check(
         "catalog_target_urls": catalog_client.target_urls,
         "circuit_breaker": catalog_client.circuit_breaker.snapshot(),
         "lamport_clock": clock
+    }
+
+
+@app.get("/metrics", tags=["Observabilidade"])
+def get_metrics(
+    response: Response,
+    x_lamport_clock: Optional[int] = Header(default=None),
+    _auth: None = Depends(auth.require_metrics_access),
+):
+    """RF-10: Métricas consolidadas de HTTP, auditoria de segurança, Circuit Breaker, Retry e SQS/DLQ."""
+    clock = tick_lamport(x_lamport_clock)
+    response.headers["X-Lamport-Clock"] = str(clock)
+    snap = observability.metrics.snapshot()
+    return {
+        "service": SERVICE_NAME,
+        "node_urn": NODE_URN,
+        "instance_id": INSTANCE_ID,
+        "lamport_clock": clock,
+        "uptime_seconds": snap["uptime_seconds"],
+        "http": snap["http"],
+        "security": snap["security"],
+        "resilience": {
+            "circuit_breaker": catalog_client.circuit_breaker.snapshot(),
+            "retry": snap["retry"],
+        },
+        "sqs": catalog_client.get_queue_metrics(),
     }
 
 def log_dns_resolution():
