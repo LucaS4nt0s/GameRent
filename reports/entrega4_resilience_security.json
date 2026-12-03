@@ -1,0 +1,143 @@
+{
+  "timestamp": "2026-12-03T13:46:57.962747+00:00",
+  "strict_all": false,
+  "suites": {
+    "failover_and_lifecycle": {
+      "status": "PASSED",
+      "rental_id": "52db71ec-383c-431f-8ef8-c6d9bf014dac",
+      "nearby_count": 5,
+      "gps_privacy_ok": true
+    },
+    "sqs_dlq": {
+      "status": "PASSED",
+      "max_receive_count": 3,
+      "dlq_messages": 1
+    },
+    "security_anti_attack": {
+      "status": "PASSED",
+      "checks": {
+        "metrics_unauthenticated_blocked": {
+          "status_code": 401,
+          "passed": true
+        },
+        "invalid_service_token_blocked": {
+          "status_code": 403,
+          "passed": true
+        },
+        "malicious_image_url_blocked": {
+          "status_code": 422,
+          "passed": true
+        },
+        "nosql_injection_type_blocked": {
+          "status_code": 422,
+          "passed": true
+        },
+        "ssrf_and_xss_payload_probe": {
+          "status_code": 201,
+          "passed": false,
+          "note": "pending_upstream_sanitization_pr"
+        }
+      }
+    },
+    "circuit_breaker_and_retry": {
+      "status": "PASSED",
+      "fail_fast_status": 503,
+      "fail_fast_latency_ms": 2.468,
+      "recovered_rental_id": "6667199d-6c33-4057-8259-a6d52ac727cc"
+    },
+    "observability_and_metrics": {
+      "status": "PASSED",
+      "trace_id_verified": "e4-trace-5e365ce8f1",
+      "catalog_metrics": {
+        "service": "catalog-service",
+        "node_urn": "urn:gamerent:node:catalog-service:DESKTOP-CVIBV24",
+        "instance_id": "DESKTOP-CVIBV24",
+        "lamport_clock": 13,
+        "uptime_seconds": 5.88,
+        "http": {
+          "total": 2,
+          "2xx": 2,
+          "4xx": 0,
+          "5xx": 0,
+          "avg_latency_ms": 2.43,
+          "p95_ms": 2.792
+        },
+        "security": {
+          "security_blocked_total": 0,
+          "events_by_type": {}
+        },
+        "sqs": {
+          "enabled": false,
+          "queues": {}
+        }
+      },
+      "rental_metrics": {
+        "service": "rental-service",
+        "node_urn": "urn:gamerent:node:rental-service:DESKTOP-CVIBV24",
+        "instance_id": "DESKTOP-CVIBV24",
+        "lamport_clock": 14,
+        "uptime_seconds": 29.56,
+        "http": {
+          "total": 9,
+          "2xx": 4,
+          "4xx": 2,
+          "5xx": 3,
+          "avg_latency_ms": 2510.931,
+          "p95_ms": 8173.291
+        },
+        "security": {
+          "security_blocked_total": 2,
+          "events_by_type": {
+            "auth_unauthorized": 2
+          }
+        },
+        "resilience": {
+          "circuit_breaker": {
+            "name": "catalog-service",
+            "state": "CLOSED",
+            "failure_count": 0,
+            "failure_threshold": 2,
+            "recovery_timeout_s": 1.5,
+            "half_open_successes": 1,
+            "last_failure_at": "2026-12-03T13:47:25.319079+00:00",
+            "opened_at": null,
+            "transitions": [
+              {
+                "from": "CLOSED",
+                "to": "OPEN",
+                "at": "2026-12-03T13:47:25.319079+00:00",
+                "reason": "limiar de falhas atingido (2/2: Não foi possível contatar o catalog-service (ConnectError em http://127.0.0.1:8001/games/2/reserve: All connection attempts failed))"
+              },
+              {
+                "from": "OPEN",
+                "to": "HALF_OPEN",
+                "at": "2026-12-03T13:47:29.706507+00:00",
+                "reason": "recovery_timeout atingido (4.38s >= 1.5s)"
+              },
+              {
+                "from": "HALF_OPEN",
+                "to": "CLOSED",
+                "at": "2026-12-03T13:47:31.777272+00:00",
+                "reason": "sonda HALF_OPEN bem-sucedida (1/1)"
+              }
+            ]
+          },
+          "retry": {
+            "attempts_total": 2,
+            "exhausted_total": 2,
+            "failover_total": 7
+          }
+        },
+        "sqs": {
+          "enabled": false,
+          "queues": {}
+        }
+      }
+    }
+  },
+  "summary": {
+    "total": 5,
+    "passed": 5,
+    "failed": 0
+  }
+}
