@@ -129,16 +129,30 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
       }),
+    updateGame: (id, payload) =>
+      requestData(`${CATALOG}/games/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    deleteGame: (id) => requestData(`${CATALOG}/games/${id}`, { method: 'DELETE' }),
+  },
+  locations: {
+    // Todos os municípios do IBGE (com coordenadas) e consulta de CEP, servidos pelo catalog-service
+    cities: () => requestData(`${CATALOG}/locations/cities`),
+    cep: (cep) => requestData(`${CATALOG}/locations/cep/${cep}`),
   },
   rental: {
     health: () => requestData(`${RENTAL}/health`),
     discovery: () => requestData(`${RENTAL}/discovery`),
-    listRentals: async ({ renterEmail, gameId, status } = {}) => {
+    listRentals: async ({ renterEmail, gameId, status, role, ownerId } = {}) => {
       const response = await request(
         `${RENTAL}/rentals${query({
           renter_email: renterEmail,
           game_id: gameId,
           status,
+          role,
+          owner_id: ownerId,
         })}`
       )
       return {

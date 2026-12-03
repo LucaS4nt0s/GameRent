@@ -1,15 +1,18 @@
 import { useState } from 'react'
-import { findCity, searchCities } from '../data/cities.js'
+import { findPlace, formatCep, isCep, lookupCep, searchPlaces, useCities } from '../utils/places.js'
 import { Icon } from './Brand.jsx'
 
 export const RADII = [5, 10, 25, 50]
 
 export default function CitySearch({ location, locating, gpsError, onGps, onCity, radius, onRadius, onSearch, dark = true }) {
-  const [text, setText] = useState(location.source === 'gps' ? '' : location.label)
+  const cities = useCities()
+  const [text, setText] = useState(location.source === 'city' ? location.label : '')
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
   const [error, setError] = useState('')
-  const hits = searchCities(text)
+  const [cepBusy, setCepBusy] = useState(false)
+  const cep = isCep(text)
+  const hits = cep ? [] : searchPlaces(cities, text)
 
   function pick(city) {
     setText(city.label)
@@ -18,15 +21,33 @@ export default function CitySearch({ location, locating, gpsError, onGps, onCity
     onCity(city)
   }
 
-  function submit(event) {
+  async function submit(event) {
     event.preventDefault()
+    if (cep) {
+      setCepBusy(true)
+      setError('')
+      try {
+        const place = await lookupCep(text)
+        setText(`${place.label} (CEP ${place.cep})`)
+        onCity(place)
+        onSearch?.()
+      } catch (err) {
+        setError(err.message)
+      } finally {
+        setCepBusy(false)
+      }
+      return
+    }
     if (text.trim()) {
-      const city = hits[active] || findCity(text)
+      const city = hits[active] || findPlace(cities, text)
       if (!city) {
-        setError('Não encontramos essa cidade. Escolha uma das sugestões.')
+        setError('Não encontramos essa cidade. Escolha uma das sugestões ou digite o CEP.')
         return
       }
       pick(city)
+    } else if (location.source === 'default') {
+      setError('Digite sua cidade ou CEP, ou use sua localização.')
+      return
     }
     onSearch?.()
   }
@@ -58,18 +79,26 @@ export default function CitySearch({ location, locating, gpsError, onGps, onCity
               setActive((i) => Math.max(0, i - 1))
             }
           }}
-          placeholder={location.source === 'gps' ? `Perto de ${location.label}` : 'Digite sua cidade'}
-          aria-label="Cidade"
+          placeholder={location.source === 'gps' ? `Perto de ${location.label}` : 'Cidade ou CEP'}
+          aria-label="Cidade ou CEP"
           autoComplete="off"
           role="combobox"
           aria-expanded={open && hits.length > 0}
           aria-controls="city-suggest"
         />
+        {open && cep && (
+          <ul className="suggest open" id="city-suggest" role="listbox">
+            <li role="option" aria-selected="true" className="act" onMouseDown={(event) => (event.preventDefault(), submit(event))}>
+              <span>Buscar pelo CEP {formatCep(text)}</span>
+              <small>Enter</small>
+            </li>
+          </ul>
+        )}
         {open && hits.length > 0 && (
           <ul className="suggest open" id="city-suggest" role="listbox">
             {hits.map((city, i) => (
               <li
-                key={city.label}
+                key={`${city.label}-${city.ibge ?? i}`}
                 role="option"
                 aria-selected={i === active}
                 className={i === active ? 'act' : ''}
@@ -94,8 +123,8 @@ export default function CitySearch({ location, locating, gpsError, onGps, onCity
             </button>
           ))}
         </div>
-        <button className="btn btn-brick" type="submit">
-          Buscar jogos
+        <button className="btn btn-brick" type="submit" disabled={cepBusy}>
+          {cepBusy ? 'Consultando CEP…' : 'Buscar jogos'}
         </button>
       </div>
       <button
