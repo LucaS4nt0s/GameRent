@@ -1,10 +1,30 @@
 const CATALOG = import.meta.env.VITE_CATALOG_URL || '/api/catalog'
 const RENTAL = import.meta.env.VITE_RENTAL_URL || '/api/rental'
 
-// Token do Cognito (id_token) quando o login real estiver ligado; os serviços podem validá-lo depois.
+// Token do Cognito (id_token) quando o login real estiver ligado; os serviços validam com JWKS.
 let authToken = null
 export function setAuthToken(token) {
   authToken = token
+}
+
+// auth.jsx registra { refresh, expired }: em 401 a API tenta renovar a sessão uma vez
+let authHandlers = null
+export function setAuthHandlers(handlers) {
+  authHandlers = handlers
+}
+
+async function send(url, options = {}) {
+  const res = await fetch(url, withAuth(options))
+  if (res.status !== 401 || !authToken || !authHandlers) return res
+  const sentToken = authToken
+  const renewed = await authHandlers.refresh()
+  if (renewed && authToken && authToken !== sentToken) {
+    const retry = await fetch(url, withAuth(options))
+    if (retry.status !== 401) return retry
+  }
+  // Sessão vencida/revogada: limpa e manda para #/entrar?next=<rota atual>
+  authHandlers.expired()
+  return res
 }
 
 function withAuth(options = {}) {
@@ -41,7 +61,7 @@ function errorMessage(body, status) {
 }
 
 async function request(url, options) {
-  const res = await fetch(url, withAuth(options))
+  const res = await send(url, options)
   const body = await parseBody(res)
   if (!res.ok) {
     const error = new Error(errorMessage(body, res.status))
@@ -155,14 +175,11 @@ export const api = {
       return { ...response.body, _meta: response.meta }
     },
     createRentalRaw: async (payload) => {
-      const res = await fetch(
-        `${RENTAL}/rentals`,
-        withAuth({
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        })
-      )
+      const res = await send(`${RENTAL}/rentals`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
       const body = await parseBody(res)
       return {
         ok: res.ok,
