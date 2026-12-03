@@ -73,12 +73,15 @@ Login, escolhido por `VITE_AUTH_PROVIDER` no build do front:
 |---|---|
 | `VITE_AUTH_PROVIDER` | `local` (padrão, login de demonstração no navegador) ou `cognito` |
 | `VITE_ADMIN_EMAILS` | e-mails tratados como admin no modo local (padrão `admin@jogai.test`) |
-| `VITE_COGNITO_DOMAIN` | domínio do Hosted UI do User Pool (ex.: `jogai.auth.sa-east-1.amazoncognito.com`) |
-| `VITE_COGNITO_CLIENT_ID` | App client público (sem segredo), com Authorization Code + PKCE |
-| `VITE_COGNITO_REDIRECT_URI` | URL de retorno cadastrada no App client (padrão: origem do site) |
+| `VITE_COGNITO_REGION` | região do User Pool (padrão `sa-east-1`) |
+| `VITE_COGNITO_CLIENT_ID` | App client público (sem segredo) com `USER_PASSWORD_AUTH` e `REFRESH_TOKEN_AUTH` |
 
-No modo `cognito`, admin é quem está no grupo `admin` do User Pool. O front envia o `id_token` no
-cabeçalho `Authorization`, e os serviços validam o token (`AUTH_PROVIDER=cognito`, ver
+No modo `cognito` o login é **nativo**: entrar, criar conta, confirmar o e-mail com o código de 6 números,
+esqueci minha senha e troca de senha temporária acontecem nas telas do Jogaí, chamando direto a API pública
+do Cognito (`InitiateAuth`, `SignUp`, `ConfirmSignUp`, `ForgotPassword`...). A sessão é renovada em
+silêncio com o `refresh_token` antes do `id_token` vencer, e um `401` da API tenta renovar uma vez antes de
+mandar a pessoa para `#/entrar?next=<rota atual>`. Admin é quem está no grupo `admin` do User Pool. O front
+envia o `id_token` no cabeçalho `Authorization`, e os serviços validam o token (`AUTH_PROVIDER=cognito`, ver
 [Segurança](infra/README.md#4-login-com-amazon-cognito-e-regras-de-acesso)).
 
 > ⚠️ O modo `local` não tem senha: qualquer pessoa entra com qualquer e-mail, inclusive o de admin.
