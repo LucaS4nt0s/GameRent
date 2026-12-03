@@ -401,6 +401,20 @@ class GamesRepository:
             ExpressionAttributeValues=values,
         )
 
+    def delete_game_if_not_rented(self, game_id: int) -> None:
+        """Exclui o jogo atomicamente apenas se existir e não estiver RENTED (FA-07)."""
+        try:
+            self.table.delete_item(
+                Key={"id": game_id},
+                ConditionExpression="attribute_exists(id) AND #st <> :rented",
+                ExpressionAttributeNames={"#st": "status"},
+                ExpressionAttributeValues={":rented": GameStatus.RENTED.value},
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise ConditionalCheckFailed("Exclusão condicional rejeitada pelo DynamoDB.") from exc
+            raise
+
     # -- leitura ----------------------------------------------------------
 
     def get_item(self, game_id: int, consistent: bool = True) -> Optional[dict]:
