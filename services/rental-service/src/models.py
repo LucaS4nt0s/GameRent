@@ -78,5 +78,7 @@ class DiscoveryResponse(BaseModel):
     internal_domain: Optional[str] = None
     dns: List[dict] = Field(default_factory=list)
     urn_schema: dict = Field(default_factory=dict)
+    # Resiliência S2S (RF-08 / issue #46)
+    circuit_breaker: Optional[dict] = None
 
 
