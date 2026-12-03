@@ -10,6 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from models import (
+    CepLocationResponse,
+    CityLocationResponse,
     ConsistencyMode,
     DiscoveryResponse,
     DNSResolutionInfo,
@@ -21,10 +23,18 @@ from models import (
     GameReleaseRequest,
     GameReserveRequest,
     GameStatus,
+    SafeUF,
     StatusUpdatePayload,
 )
 from database import build_seed_games, repository, is_conditional_failure
-from geo_utils import calculate_haversine_distance
+from geo_utils import (
+    CepNotFoundError,
+    CepServiceUnavailableError,
+    calculate_haversine_distance,
+    normalize_geo_text,
+    resolve_cep,
+    search_ibge_cities,
+)
 import naming
 import auth
 from lamport_clock import LamportClock, clock as lamport_clock, get_lamport_time, tick_lamport
@@ -232,11 +242,20 @@ def _set_read_headers(response: Response, consistency: ConsistencyMode, latency_
     return {"consistency_mode": consistency, "db_read_latency_ms": latency_ms, "served_by_node": NODE_URN}
 
 
-def _matches(g: Game, status_filter: Optional[GameStatus], category: Optional[str], owner_id: Optional[str]) -> bool:
+def _matches(
+    g: Game,
+    status_filter: Optional[GameStatus],
+    category: Optional[str],
+    owner_id: Optional[str],
+    city: Optional[str] = None,
+    uf: Optional[str] = None,
+) -> bool:
     return (
         (not status_filter or g.status == status_filter)
         and (not category or g.category.lower() == category.strip().lower())
         and (not owner_id or g.owner_id == owner_id)
+        and (not city or normalize_geo_text(g.city) == normalize_geo_text(city))
+        and (not uf or g.uf.upper() == uf.strip().upper())
     )
 
 
@@ -357,6 +376,8 @@ def list_games(
     status_filter: Optional[GameStatus] = None,
     category: Optional[SafeStr] = Query(None, max_length=50),
     owner_id: Optional[SafeStr] = Query(None, max_length=128),
+    city: Optional[SafeStr] = Query(None, min_length=1, max_length=100),
+    uf: Optional[SafeUF] = Query(None),
     consistency: ConsistencyMode = "strong",
 ):
     """FA-02: Lista jogos com filtros opcionais e seletor de consistência, omitindo coordenadas de GPS."""
@@ -365,7 +386,7 @@ def list_games(
     return [
         GamePublicResponse(**g.model_dump(), **meta)
         for g in games
-        if _matches(g, status_filter, category, owner_id)
+        if _matches(g, status_filter, category, owner_id, city=city, uf=uf)
     ]
 
 
@@ -374,23 +395,51 @@ def list_nearby_games(
     response: Response,
     lat: float = Query(..., ge=-90.0, le=90.0, description="Latitude do locatário"),
     lon: float = Query(..., ge=-180.0, le=180.0, description="Longitude do locatário"),
-    max_km: float = Query(10.0, gt=0, description="Raio máximo de busca em km"),
+    max_km: Optional[float] = Query(None, gt=0, le=5000.0, description="Raio máximo de busca em km"),
+    radius_km: Optional[float] = Query(None, gt=0, le=5000.0, description="Alias opcional de max_km"),
     status_filter: Optional[GameStatus] = None,
     category: Optional[SafeStr] = Query(None, max_length=50),
     owner_id: Optional[SafeStr] = Query(None, max_length=128),
+    city: Optional[SafeStr] = Query(None, min_length=1, max_length=100),
+    uf: Optional[SafeUF] = Query(None),
     consistency: ConsistencyMode = "strong",
 ):
-    """FA-02: Calcula a distância Haversine em memória sem expor as coordenadas reais do locador."""
+    """FA-02 / FA-06: Calcula distância Haversine aplicando interseção dupla de raios (locatário e locador)."""
+    effective_max_km = max_km if max_km is not None else (radius_km if radius_km is not None else 10.0)
     games, latency_ms = _read_games(consistency)
     meta = _set_read_headers(response, consistency, latency_ms)
     results = [
         GameNearbyResponse(**g.model_dump(), **meta, distance_km=dist)
         for g in games
-        if _matches(g, status_filter, category, owner_id)
-        and (dist := calculate_haversine_distance(lat, lon, g.latitude, g.longitude)) <= max_km
+        if _matches(g, status_filter, category, owner_id, city=city, uf=uf)
+        and (dist := calculate_haversine_distance(lat, lon, g.latitude, g.longitude)) <= effective_max_km
+        and dist <= g.max_radius_km
     ]
     results.sort(key=lambda x: x.distance_km)
     return results
+
+
+@app.get("/locations/cities", response_model=List[CityLocationResponse], tags=["Localização"])
+def list_ibge_cities(
+    q: Optional[SafeStr] = Query(None, max_length=100, description="Busca por nome do município (ou 'Cidade, UF')"),
+    uf: Optional[SafeUF] = Query(None, description="Filtro opcional por UF (2 letras)"),
+    limit: Optional[int] = Query(None, ge=1, le=6000, description="Limite máximo de municípios retornados"),
+):
+    """FA-06: Lista ou filtra os municípios brasileiros do IBGE com coordenadas da sede."""
+    return search_ibge_cities(q=q, uf=uf, limit=limit)
+
+
+@app.get("/locations/cep/{cep}", response_model=CepLocationResponse, tags=["Localização"])
+def lookup_cep(cep: str):
+    """FA-06: Resolve CEP brasileiro via BrasilAPI v2 / ViaCEP sem redirecionamentos SSRF."""
+    try:
+        return resolve_cep(cep)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    except CepNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except CepServiceUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
 
 
 @app.get("/games/{game_id}", response_model=GamePublicResponse, tags=["Catálogo"])
