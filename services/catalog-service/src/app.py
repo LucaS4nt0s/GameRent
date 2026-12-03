@@ -691,20 +691,174 @@ def _normalize_sqs_url(queue_url: str, endpoint: Optional[str]) -> str:
     return queue_url
 
 
-def _get_or_create_sqs_queue(sqs, name: str, endpoint: Optional[str]) -> str:
+SQS_DETERMINISTIC_STATUSES = {200, 400, 403, 404, 409}
+
+
+def _get_or_create_sqs_queue(sqs, name: str, endpoint: Optional[str], attributes: Optional[dict] = None) -> str:
     try:
         url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
     except Exception:
         try:
-            url = sqs.create_queue(QueueName=name)["QueueUrl"]
+            kwargs = {"QueueName": name}
+            if attributes:
+                kwargs["Attributes"] = attributes
+            url = sqs.create_queue(**kwargs)["QueueUrl"]
         except Exception:
             # Corrida entre processos: outra instância pode ter criado a fila neste instante
             url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
     return _normalize_sqs_url(url, endpoint)
 
 
-def _sqs_worker():
+def _ensure_sqs_queue_with_dlq(
+    sqs,
+    req_queue_name: str,
+    endpoint: Optional[str],
+    dlq_name: Optional[str] = None,
+    max_receive_count: Optional[int] = None,
+) -> tuple[str, str]:
+    """
+    Provisiona a Dead-Letter Queue (gamerent_catalog_dlq) e vincula a RedrivePolicy
+    na fila principal de requisições do catálogo (compatível com ElasticMQ e Amazon SQS).
+    """
     import json
+
+    dlq_queue_name = dlq_name or os.getenv("CATALOG_DLQ_NAME", "gamerent_catalog_dlq")
+    max_receives = max_receive_count or int(os.getenv("SQS_MAX_RECEIVE_COUNT", "3"))
+
+    dlq_url = _get_or_create_sqs_queue(sqs, dlq_queue_name, endpoint)
+    dlq_attrs = sqs.get_queue_attributes(QueueUrl=dlq_url, AttributeNames=["QueueArn"]).get("Attributes", {})
+    dlq_arn = dlq_attrs.get("QueueArn")
+
+    redrive_policy = (
+        json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": str(max_receives)})
+        if dlq_arn
+        else None
+    )
+    req_attrs = {"RedrivePolicy": redrive_policy} if redrive_policy else None
+    req_url = _get_or_create_sqs_queue(sqs, req_queue_name, endpoint, attributes=req_attrs)
+
+    if redrive_policy:
+        try:
+            sqs.set_queue_attributes(QueueUrl=req_url, Attributes={"RedrivePolicy": redrive_policy})
+            logger.info(
+                f"[SQS_DLQ] RedrivePolicy configurada na fila '{req_queue_name}' -> "
+                f"DLQ '{dlq_queue_name}' (maxReceiveCount={max_receives})"
+            )
+        except Exception as exc:
+            logger.warning(f"[SQS_DLQ] Não foi possível aplicar RedrivePolicy em '{req_queue_name}': {exc}")
+
+    return req_url, dlq_url
+
+
+def get_sqs_queue_metrics(sqs=None) -> dict:
+    """
+    Consulta atributos ApproximateNumberOfMessages e ApproximateNumberOfMessagesNotVisible
+    da fila principal e da DLQ do catálogo para exibição em /metrics e /admin.
+    """
+    endpoint = os.getenv("SQS_ENDPOINT_URL") or None
+    use_sqs = bool(endpoint) or os.getenv("USE_SQS", "").lower() in ("1", "true", "yes")
+    if sqs is None and not use_sqs:
+        return {"enabled": False, "queues": {}}
+
+    req_queue_name = os.getenv("CATALOG_REQUESTS_QUEUE_NAME", "gamerent_catalog_requests")
+    dlq_queue_name = os.getenv("CATALOG_DLQ_NAME", "gamerent_catalog_dlq")
+    result = {"enabled": True, "queues": {}}
+    try:
+        client = sqs or _get_sqs_client()
+        for label, qname in (("requests", req_queue_name), ("dlq", dlq_queue_name)):
+            try:
+                qurl = _normalize_sqs_url(client.get_queue_url(QueueName=qname)["QueueUrl"], endpoint)
+                attrs = client.get_queue_attributes(
+                    QueueUrl=qurl,
+                    AttributeNames=[
+                        "ApproximateNumberOfMessages",
+                        "ApproximateNumberOfMessagesNotVisible",
+                    ],
+                ).get("Attributes", {})
+                result["queues"][label] = {
+                    "name": qname,
+                    "approximate_messages": int(attrs.get("ApproximateNumberOfMessages", 0)),
+                    "approximate_messages_not_visible": int(attrs.get("ApproximateNumberOfMessagesNotVisible", 0)),
+                }
+            except Exception as exc:
+                result["queues"][label] = {"name": qname, "error": str(exc)}
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def _process_sqs_message(sqs, req_url: str, msg: dict, endpoint: Optional[str]) -> bool:
+    """
+    Processa uma única mensagem SQS do catálogo sem perda silenciosa.
+    Retorna True se a mensagem foi confirmada (deletada) ou False se mantida na fila
+    para reentrega automática após VisibilityTimeout (até encaminhamento à DLQ).
+    """
+    import json
+
+    receipt = msg["ReceiptHandle"]
+    msg_id = msg.get("MessageId", "unknown")
+    receive_count = int((msg.get("Attributes") or {}).get("ApproximateReceiveCount", 1))
+
+    try:
+        body = json.loads(msg["Body"])
+        corr_id = body.get("correlation_id")
+        reply_to = body.get("reply_to")
+        if reply_to:
+            reply_to = _normalize_sqs_url(reply_to, endpoint)
+        action = body.get("action")
+        payload = body.get("payload", {})
+        clock = tick_lamport(payload.get("lamport_clock"))
+
+        # Autenticação da mensagem (espelha auth.require_service_or_admin das rotas HTTP):
+        # com SERVICE_TOKEN configurado, qualquer ação exige o token no corpo da mensagem.
+        if not auth.verify_service_token(body.get("service_token")):
+            res = {"status": 403, "detail": "Mensagem SQS rejeitada: service_token ausente ou inválido.", "lamport_clock": clock}
+        elif action == "set_status":
+            # set_status exige contexto de dono (auth.require_user + checagem de owner no
+            # HTTP). Via SQS não existe esse contexto, então negar evita escalada de privilégio.
+            res = {"status": 403, "detail": "Atualização de status não é permitida via SQS; use o endpoint HTTP autenticado.", "lamport_clock": clock}
+        elif action == "reserve":
+            res = _core_reserve(payload["game_id"], payload["rental_id"], payload["renter_name"], clock)
+        elif action == "release":
+            if payload.get("force"):
+                # A liberação forçada ignora a locação ativa e não deve ser aceita
+                # por mensageria interna; use o endpoint HTTP com ADMIN_TOKEN.
+                res = {"status": 403, "detail": "Liberação forçada não é permitida via SQS.", "lamport_clock": clock}
+            else:
+                res = _core_release(payload["game_id"], payload.get("rental_id"), False, clock)
+        elif action == "get_game":
+            gid = payload["game_id"]
+            game, _ = _read_game(gid, "strong")
+            if game is None:
+                res = {"status": 404, "detail": f"Jogo {gid} não encontrado.", "lamport_clock": clock}
+            else:
+                res = {"status": 200, "data": GamePublicResponse(**game.model_dump(), served_by_node=NODE_URN).model_dump(), "lamport_clock": clock}
+        else:
+            res = {"status": 400, "detail": f"Ação desconhecida: {action}", "lamport_clock": clock}
+
+        status_code = int(res.get("status", 500))
+        if status_code not in SQS_DETERMINISTIC_STATUSES:
+            logger.warning(
+                f"[SQS_CONSUMER] Falha transitória (status={status_code}) na mensagem {msg_id} "
+                f"(action={action}, receive_count={receive_count}). Mensagem mantida na fila para reentrega/DLQ."
+            )
+            return False
+
+        if reply_to and corr_id:
+            res["correlation_id"] = corr_id
+            sqs.send_message(QueueUrl=reply_to, MessageBody=json.dumps(res))
+
+        sqs.delete_message(QueueUrl=req_url, ReceiptHandle=receipt)
+        return True
+    except Exception as exc:
+        logger.error(
+            f"[SQS_CONSUMER] Exceção ao processar mensagem SQS {msg_id} "
+            f"(receive_count={receive_count}): {exc}. Mensagem NÃO deletada para permitir reentrega/DLQ."
+        )
+        return False
+
+
+def _sqs_worker():
     endpoint = os.getenv("SQS_ENDPOINT_URL") or None
     req_queue_name = os.getenv("CATALOG_REQUESTS_QUEUE_NAME", "gamerent_catalog_requests")
     sqs = None
@@ -713,8 +867,8 @@ def _sqs_worker():
     while True:
         try:
             sqs = _get_sqs_client()
-            req_url = _get_or_create_sqs_queue(sqs, req_queue_name, endpoint)
-            logger.info(f"Consumidor SQS do Catálogo ativo na fila: {req_url}")
+            req_url, dlq_url = _ensure_sqs_queue_with_dlq(sqs, req_queue_name, endpoint)
+            logger.info(f"Consumidor SQS do Catálogo ativo na fila: {req_url} (DLQ: {dlq_url})")
             break
         except Exception as exc:
             logger.warning(f"Aguardando inicialização da fila SQS {req_queue_name}: {exc}")
@@ -726,53 +880,10 @@ def _sqs_worker():
                 QueueUrl=req_url,
                 MaxNumberOfMessages=5,
                 WaitTimeSeconds=2,
+                AttributeNames=["ApproximateReceiveCount"],
             )
             for msg in resp.get("Messages", []):
-                receipt = msg["ReceiptHandle"]
-                try:
-                    body = json.loads(msg["Body"])
-                    corr_id = body.get("correlation_id")
-                    reply_to = body.get("reply_to")
-                    if reply_to:
-                        reply_to = _normalize_sqs_url(reply_to, endpoint)
-                    action = body.get("action")
-                    payload = body.get("payload", {})
-                    clock = tick_lamport(payload.get("lamport_clock"))
-
-                    # Autenticação da mensagem (espelha auth.require_service_or_admin das rotas HTTP):
-                    # com SERVICE_TOKEN configurado, qualquer ação exige o token no corpo da mensagem.
-                    if not auth.verify_service_token(body.get("service_token")):
-                        res = {"status": 403, "detail": "Mensagem SQS rejeitada: service_token ausente ou inválido.", "lamport_clock": clock}
-                    elif action == "set_status":
-                        # set_status exige contexto de dono (auth.require_user + checagem de owner no
-                        # HTTP). Via SQS não existe esse contexto, então negar evita escalada de privilégio.
-                        res = {"status": 403, "detail": "Atualização de status não é permitida via SQS; use o endpoint HTTP autenticado.", "lamport_clock": clock}
-                    elif action == "reserve":
-                        res = _core_reserve(payload["game_id"], payload["rental_id"], payload["renter_name"], clock)
-                    elif action == "release":
-                        if payload.get("force"):
-                            # A liberação forçada ignora a locação ativa e não deve ser aceita
-                            # por mensageria interna; use o endpoint HTTP com ADMIN_TOKEN.
-                            res = {"status": 403, "detail": "Liberação forçada não é permitida via SQS.", "lamport_clock": clock}
-                        else:
-                            res = _core_release(payload["game_id"], payload.get("rental_id"), False, clock)
-                    elif action == "get_game":
-                        gid = payload["game_id"]
-                        game, _ = _read_game(gid, "strong")
-                        if game is None:
-                            res = {"status": 404, "detail": f"Jogo {gid} não encontrado.", "lamport_clock": clock}
-                        else:
-                            res = {"status": 200, "data": GamePublicResponse(**game.model_dump(), served_by_node=NODE_URN).model_dump(), "lamport_clock": clock}
-                    else:
-                        res = {"status": 400, "detail": f"Ação desconhecida: {action}", "lamport_clock": clock}
-
-                    if reply_to and corr_id:
-                        res["correlation_id"] = corr_id
-                        sqs.send_message(QueueUrl=reply_to, MessageBody=json.dumps(res))
-                except Exception as exc:
-                    logger.error(f"Erro processando mensagem SQS no catálogo: {exc}")
-                finally:
-                    sqs.delete_message(QueueUrl=req_url, ReceiptHandle=receipt)
+                _process_sqs_message(sqs, req_url, msg, endpoint)
         except Exception:
             time.sleep(1)
 

@@ -59,12 +59,15 @@ class CatalogClient:
         self.region = os.getenv("AWS_REGION", "sa-east-1")
         self.req_queue_name = os.getenv("CATALOG_REQUESTS_QUEUE_NAME", "gamerent_catalog_requests")
         self.resp_queue_name = os.getenv("RENTAL_RESPONSES_QUEUE_NAME", "gamerent_rental_responses")
+        self.dlq_queue_name = os.getenv("CATALOG_DLQ_NAME", "gamerent_catalog_dlq")
+        self.max_receive_count = int(os.getenv("SQS_MAX_RECEIVE_COUNT", "3"))
         self.use_sqs = bool(self.endpoint) or os.getenv("USE_SQS", "").lower() in ("1", "true", "yes")
         self.circuit_breaker = CircuitBreaker(name="catalog-service")
 
         self.sqs = None
         self.req_queue_url: Optional[str] = None
         self.resp_queue_url: Optional[str] = None
+        self.dlq_queue_url: Optional[str] = None
         self._pending: Dict[str, asyncio.Future] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._lock = threading.Lock()
@@ -184,12 +187,15 @@ class CatalogClient:
             return urlunparse(q_p._replace(scheme=end_p.scheme, netloc=end_p.netloc))
         return queue_url
 
-    def _get_queue_url(self, name: str) -> str:
+    def _get_queue_url(self, name: str, attributes: Optional[dict] = None) -> str:
         try:
             url = self.sqs.get_queue_url(QueueName=name)["QueueUrl"]
         except Exception:
             try:
-                url = self.sqs.create_queue(QueueName=name)["QueueUrl"]
+                kwargs = {"QueueName": name}
+                if attributes:
+                    kwargs["Attributes"] = attributes
+                url = self.sqs.create_queue(**kwargs)["QueueUrl"]
             except Exception:
                 # Corrida entre processos: outra instância pode ter criado a fila neste instante
                 url = self.sqs.get_queue_url(QueueName=name)["QueueUrl"]
@@ -197,10 +203,102 @@ class CatalogClient:
 
     def _ensure_queues(self):
         with self._lock:
+            if not self.dlq_queue_url:
+                self.dlq_queue_url = self._get_queue_url(self.dlq_queue_name)
             if not self.req_queue_url:
-                self.req_queue_url = self._get_queue_url(self.req_queue_name)
+                dlq_arn = self.sqs.get_queue_attributes(
+                    QueueUrl=self.dlq_queue_url,
+                    AttributeNames=["QueueArn"],
+                ).get("Attributes", {}).get("QueueArn")
+                redrive_policy = (
+                    json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": str(self.max_receive_count)})
+                    if dlq_arn
+                    else None
+                )
+                req_attrs = {"RedrivePolicy": redrive_policy} if redrive_policy else None
+                self.req_queue_url = self._get_queue_url(self.req_queue_name, attributes=req_attrs)
+                if redrive_policy:
+                    try:
+                        self.sqs.set_queue_attributes(
+                            QueueUrl=self.req_queue_url,
+                            Attributes={"RedrivePolicy": redrive_policy},
+                        )
+                    except Exception as exc:
+                        logger.warning(f"[SQS_DLQ] Falha ao aplicar RedrivePolicy em {self.req_queue_name}: {exc}")
             if not self.resp_queue_url:
                 self.resp_queue_url = self._get_queue_url(self.resp_queue_name)
+
+    def get_queue_metrics(self) -> Dict[str, Any]:
+        """Retorna métricas de profundidade das filas SQS (principal, respostas e DLQ)."""
+        if not self.use_sqs or self.sqs is None:
+            return {"enabled": False, "queues": {}}
+        try:
+            self._ensure_queues()
+        except Exception as exc:
+            return {"enabled": True, "error": str(exc), "queues": {}}
+
+        queues: Dict[str, Any] = {}
+        for label, qname, qurl in (
+            ("requests", self.req_queue_name, self.req_queue_url),
+            ("responses", self.resp_queue_name, self.resp_queue_url),
+            ("dlq", self.dlq_queue_name, self.dlq_queue_url),
+        ):
+            try:
+                attrs = self.sqs.get_queue_attributes(
+                    QueueUrl=qurl,
+                    AttributeNames=[
+                        "ApproximateNumberOfMessages",
+                        "ApproximateNumberOfMessagesNotVisible",
+                    ],
+                ).get("Attributes", {})
+                queues[label] = {
+                    "name": qname,
+                    "approximate_messages": int(attrs.get("ApproximateNumberOfMessages", 0)),
+                    "approximate_messages_not_visible": int(attrs.get("ApproximateNumberOfMessagesNotVisible", 0)),
+                }
+            except Exception as exc:
+                queues[label] = {"name": qname, "error": str(exc)}
+        return {"enabled": True, "queues": queues}
+
+    def _handle_response_message(self, msg: dict) -> bool:
+        """Processa uma mensagem da fila de respostas com log de auditoria para payloads malformados."""
+        receipt = msg["ReceiptHandle"]
+        msg_id = msg.get("MessageId", "unknown")
+        raw_body = msg.get("Body", "")
+        try:
+            data = json.loads(raw_body)
+            if not isinstance(data, dict):
+                raise ValueError("Payload JSON de resposta não é um objeto dict")
+        except Exception as err:
+            safe_preview = str(raw_body)[:200].replace("\r", " ").replace("\n", " ")
+            logger.error(
+                f"[SQS_AUDIT] Mensagem malformada descartada da fila de respostas "
+                f"(MessageId={msg_id}, erro={err}, preview='{safe_preview}')"
+            )
+            self.sqs.delete_message(QueueUrl=self.resp_queue_url, ReceiptHandle=receipt)
+            return False
+
+        corr_id = data.get("correlation_id")
+        if not corr_id:
+            logger.warning(
+                f"[SQS_AUDIT] Mensagem sem correlation_id na fila de respostas "
+                f"(MessageId={msg_id}); descartando após auditoria."
+            )
+            self.sqs.delete_message(QueueUrl=self.resp_queue_url, ReceiptHandle=receipt)
+            return False
+
+        with self._lock:
+            fut = self._pending.get(corr_id)
+        if fut is not None and self._loop:
+            self._loop.call_soon_threadsafe(
+                lambda f=fut, d=data: f.set_result(d) if not f.done() else None
+            )
+        else:
+            logger.warning(
+                f"[SQS_AUDIT] Resposta órfã ou expirada recebida (MessageId={msg_id}, correlation_id={corr_id})."
+            )
+        self.sqs.delete_message(QueueUrl=self.resp_queue_url, ReceiptHandle=receipt)
+        return True
 
     def _response_worker(self):
         while True:
@@ -217,20 +315,10 @@ class CatalogClient:
                     WaitTimeSeconds=2,
                 )
                 for msg in resp.get("Messages", []):
-                    receipt = msg["ReceiptHandle"]
                     try:
-                        data = json.loads(msg["Body"])
-                        corr_id = data.get("correlation_id")
-                        with self._lock:
-                            fut = self._pending.get(corr_id) if corr_id else None
-                        if fut is not None and self._loop:
-                            self._loop.call_soon_threadsafe(
-                                lambda f=fut, d=data: f.set_result(d) if not f.done() else None
-                            )
+                        self._handle_response_message(msg)
                     except Exception as err:
-                        logger.error(f"Erro ao processar mensagem SQS: {err}")
-                    finally:
-                        self.sqs.delete_message(QueueUrl=self.resp_queue_url, ReceiptHandle=receipt)
+                        logger.error(f"[SQS_AUDIT] Erro inesperado no _response_worker: {err}")
             except Exception:
                 threading.Event().wait(1)
 
