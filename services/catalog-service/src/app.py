@@ -26,6 +26,7 @@ from database import build_seed_games, repository, is_conditional_failure
 from geo_utils import calculate_haversine_distance
 import naming
 import auth
+import observability
 from lamport_clock import LamportClock, clock as lamport_clock, get_lamport_time, tick_lamport
 
 SERVICE_NAME = "catalog-service"
@@ -58,6 +59,11 @@ app = FastAPI(
 )
 
 app.add_middleware(CORSMiddleware, **auth.cors_settings())
+app.add_middleware(
+    observability.ObservabilityMiddleware,
+    get_lamport_fn=get_lamport_time,
+    service_name=SERVICE_NAME,
+)
 
 # ponytail: lock em memória por processo; migrar para DynamoDB ConditionalExpression em multi-réplica
 _lock = threading.Lock()
@@ -243,6 +249,28 @@ def health_check(
         "instance_id": INSTANCE_ID,
         "total_games": len(games),
         "lamport_clock": clock
+    }
+
+
+@app.get("/metrics", tags=["Observabilidade"])
+def get_metrics(
+    response: Response,
+    x_lamport_clock: Optional[int] = Header(default=None),
+    _auth: None = Depends(auth.require_metrics_access),
+):
+    """RF-10: Métricas consolidadas de HTTP, auditoria de segurança e filas SQS/DLQ."""
+    clock = tick_lamport(x_lamport_clock)
+    response.headers["X-Lamport-Clock"] = str(clock)
+    snap = observability.metrics.snapshot()
+    return {
+        "service": SERVICE_NAME,
+        "node_urn": NODE_URN,
+        "instance_id": INSTANCE_ID,
+        "lamport_clock": clock,
+        "uptime_seconds": snap["uptime_seconds"],
+        "http": snap["http"],
+        "security": snap["security"],
+        "sqs": get_sqs_queue_metrics(),
     }
 
 
@@ -799,8 +827,11 @@ def _process_sqs_message(sqs, req_url: str, msg: dict, endpoint: Optional[str]) 
     msg_id = msg.get("MessageId", "unknown")
     receive_count = int((msg.get("Attributes") or {}).get("ApproximateReceiveCount", 1))
 
+    req_token = None
     try:
         body = json.loads(msg["Body"])
+        if body.get("request_id"):
+            req_token = observability.set_request_id(body.get("request_id"))
         corr_id = body.get("correlation_id")
         reply_to = body.get("reply_to")
         if reply_to:
@@ -852,10 +883,13 @@ def _process_sqs_message(sqs, req_url: str, msg: dict, endpoint: Optional[str]) 
         return True
     except Exception as exc:
         logger.error(
-            f"[SQS_CONSUMER] Exceção ao processar mensagem SQS {msg_id} "
+            f"[SQS_CONSUMER] [REQ_ID={observability.get_request_id()}] Exceção ao processar mensagem SQS {msg_id} "
             f"(receive_count={receive_count}): {exc}. Mensagem NÃO deletada para permitir reentrega/DLQ."
         )
         return False
+    finally:
+        if req_token is not None:
+            observability.reset_request_id(req_token)
 
 
 def _sqs_worker():
