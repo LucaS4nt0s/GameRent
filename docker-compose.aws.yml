@@ -30,9 +30,9 @@ services:
     build:
       args:
         VITE_AUTH_PROVIDER: cognito
-        VITE_COGNITO_DOMAIN: ${VITE_COGNITO_DOMAIN:?defina VITE_COGNITO_DOMAIN}
+        # Login nativo nas telas do Jogaí (RF-13): App client público criado por infra/setup_cognito.sh
+        VITE_COGNITO_REGION: ${AWS_REGION:-sa-east-1}
         VITE_COGNITO_CLIENT_ID: ${COGNITO_CLIENT_ID:?defina COGNITO_CLIENT_ID}
-        VITE_COGNITO_REDIRECT_URI: ${VITE_COGNITO_REDIRECT_URI:?defina VITE_COGNITO_REDIRECT_URI}
 
   catalog-service:
     environment:
