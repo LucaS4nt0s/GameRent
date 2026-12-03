@@ -82,8 +82,39 @@
     {
       "Sid": "LeituraEc2ParaSetupRoute53",
       "Effect": "Allow",
-      "Action": ["ec2:DescribeInstances", "ec2:DescribeVpcs", "ec2:DescribeVpcAttribute"],
+      "Action": [
+        "ec2:DescribeInstances",
+        "ec2:DescribeVpcs",
+        "ec2:DescribeVpcAttribute"
+      ],
       "Resource": "*"
+    },
+    {
+      "Sid": "SSMLerSegredosGameRentProd",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetParametersByPath",
+        "ssm:GetParameters",
+        "ssm:GetParameter"
+      ],
+      "Resource": [
+        "arn:aws:ssm:sa-east-1:*:parameter/gamerent/prod",
+        "arn:aws:ssm:sa-east-1:*:parameter/gamerent/prod/*"
+      ]
+    },
+    {
+      "Sid": "KMSDecryptSomenteViaSSMGameRent",
+      "Effect": "Allow",
+      "Action": "kms:Decrypt",
+      "Resource": "arn:aws:kms:sa-east-1:*:key/*",
+      "Condition": {
+        "StringEquals": {
+          "kms:ViaService": "ssm.sa-east-1.amazonaws.com"
+        },
+        "StringLike": {
+          "kms:EncryptionContext:PARAMETER_ARN": "arn:aws:ssm:sa-east-1:*:parameter/gamerent/prod/*"
+        }
+      }
     }
   ]
 }
