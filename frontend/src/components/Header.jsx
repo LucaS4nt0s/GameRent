@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Icon, Logo } from './Brand.jsx'
 import { firstName, initials } from '../utils/format.js'
-import { navigate } from '../router.js'
+import { loginPath, navigate } from '../router.js'
 
 export function goToSection(id) {
   if (window.location.hash.replace(/^#/, '').split('?')[0] !== '/') {
@@ -57,7 +57,7 @@ export default function Header({ user, withYou = 0, cityLabel, onLogout, variant
         )}
         <div className="nav-right">
           {variant !== 'admin' && (
-            <button className="city-pill" type="button" onClick={() => goToSection('buscar')} title="Alterar cidade">
+            <button className={`city-pill ${cityLabel === 'Escolha sua cidade' ? 'ask' : ''}`} type="button" onClick={() => goToSection('buscar')} title="Alterar cidade">
               <Icon id="pin" />
               <span className="lbl">{cityLabel}</span>
             </button>
@@ -85,6 +85,9 @@ export default function Header({ user, withYou = 0, cityLabel, onLogout, variant
                   <button role="menuitem" type="button" onClick={() => go('/conta/jogos')}>
                     Meus jogos anunciados
                   </button>
+                  <button role="menuitem" type="button" onClick={() => go('/conta/recebidas')}>
+                    Locações recebidas
+                  </button>
                   <button role="menuitem" type="button" onClick={() => go('/conta/dados')}>
                     Minha conta
                   </button>
@@ -100,7 +103,7 @@ export default function Header({ user, withYou = 0, cityLabel, onLogout, variant
               )}
             </div>
           ) : (
-            <a className="btn btn-ink" href={`#/entrar?next=${encodeURIComponent(window.location.hash.slice(1) || '/')}`}>
+            <a className="btn btn-ink" href={`#${loginPath()}`}>
               Entrar
             </a>
           )}
