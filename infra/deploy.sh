@@ -5,6 +5,8 @@
 #   cd /opt/gamerent && sudo bash infra/deploy.sh dev        # outra branch, para testar
 #
 # Pré-requisitos: /opt/gamerent/.env preenchido (modelo em .env.example) e a IAM Role na instância.
+# Segredos (SERVICE_TOKEN, ADMIN_TOKEN, Cognito) vêm do SSM Parameter Store /gamerent/prod/*
+# (infra/setup_ssm_secrets.sh) e têm prioridade sobre o .env.
 set -euo pipefail
 
 BRANCH="${1:-main}"
@@ -23,10 +25,23 @@ git fetch --prune origin
 git checkout "$BRANCH"
 git reset --hard "origin/$BRANCH"
 
-echo "==> Construindo e subindo os containers"
+echo "==> Carregando configuração (.env) e segredos (SSM)"
 set -a
 . ./.env
 set +a
+export AWS_REGION="${AWS_REGION:-sa-east-1}"
+# shellcheck disable=SC1091
+. infra/load_ssm_env.sh
+
+# Backends só na própria EC2: tráfego externo passa por CloudFront -> Nginx (RF-12)
+export BACKEND_BIND_IP=127.0.0.1
+
+if [ -z "${CORS_ORIGINS:-}" ] || [ "$CORS_ORIGINS" = "*" ]; then
+  echo "ERRO: defina CORS_ORIGINS com o endereço do site (ex.: https://dxxxx.cloudfront.net); '*' não é aceito em produção." >&2
+  exit 1
+fi
+
+echo "==> Construindo e subindo os containers"
 "${COMPOSE[@]}" up -d --build --remove-orphans
 
 echo "==> Esperando os serviços ficarem saudáveis (até 3 min)"
@@ -34,6 +49,15 @@ for _ in $(seq 1 36); do
   unhealthy=$("${COMPOSE[@]}" ps --format '{{.Name}} {{.Health}}' | awk '$2 != "" && $2 != "healthy"')
   if [ -z "$unhealthy" ]; then
     "${COMPOSE[@]}" ps
+    echo "==> Portas dos backends (devem aparecer só em 127.0.0.1)"
+    if command -v ss >/dev/null 2>&1; then
+      exposed=$(ss -ltnH '( sport = :8001 or sport = :8002 or sport = :8003 )' | awk '{print $4}' | grep -v '^127\.0\.0\.1:' || true)
+      if [ -n "$exposed" ]; then
+        echo "ERRO: backend exposto fora do localhost: $exposed" >&2
+        exit 1
+      fi
+      ss -ltnH '( sport = :8001 or sport = :8002 or sport = :8003 )' | awk '{print "    " $4}'
+    fi
     echo "==> Deploy concluído: $(git rev-parse --short HEAD) da branch $BRANCH"
     docker image prune -f >/dev/null
     exit 0
