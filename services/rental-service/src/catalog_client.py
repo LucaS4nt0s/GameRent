@@ -45,6 +45,13 @@ class GameConflictError(Exception):
         self.lamport_clock = lamport_clock
 
 
+class SelfRentalError(Exception):
+    """Erro quando o locador tenta alugar o próprio anúncio (403 Forbidden)."""
+    def __init__(self, message: str, lamport_clock: Optional[int] = None):
+        super().__init__(message)
+        self.lamport_clock = lamport_clock
+
+
 class CatalogClient:
     """
     Cliente de mensageria assíncrona (Amazon SQS) e RPC HTTP responsável
@@ -135,8 +142,8 @@ class CatalogClient:
         except _TransientCatalogError as exc:
             self.circuit_breaker.record_failure(str(exc))
             raise
-        except (GameConflictError, GameNotFoundError):
-            # 404/409 são respostas de negócio: o catálogo está no ar e respondeu. Conta como sucesso
+        except (GameConflictError, GameNotFoundError, SelfRentalError):
+            # 403(SELF_RENTAL)/404/409 são respostas de negócio: o catálogo está no ar e respondeu. Conta como sucesso
             # para o Circuit Breaker, senão um disjuntor em HALF_OPEN nunca voltaria a CLOSED com elas.
             self.circuit_breaker.record_success()
             raise
@@ -360,7 +367,7 @@ class CatalogClient:
         except asyncio.TimeoutError:
             raise _TransientCatalogError("Timeout aguardando resposta do catalog-service via Amazon SQS")
         except Exception as exc:
-            if isinstance(exc, (GameConflictError, GameNotFoundError, CatalogCommunicationError)):
+            if isinstance(exc, (GameConflictError, GameNotFoundError, SelfRentalError, CatalogCommunicationError)):
                 raise
             raise _TransientCatalogError(f"Falha de mensageria SQS com catalog-service: {exc}")
         finally:
@@ -375,6 +382,11 @@ class CatalogClient:
             return data
         elif status_code == 409:
             raise GameConflictError(resp.get("detail", "Jogo indisponível ou já reservado."), lamport_clock=resp.get("lamport_clock"))
+        elif status_code == 403:
+            detail = resp.get("detail", "Operação negada pelo catalog-service.")
+            if resp.get("error_code") == "SELF_RENTAL":
+                raise SelfRentalError(detail, lamport_clock=resp.get("lamport_clock"))
+            raise CatalogCommunicationError(detail)
         elif status_code == 404:
             raise GameNotFoundError(resp.get("detail", "Jogo com ID informado não encontrado no catálogo."))
         elif status_code in TRANSIENT_HTTP_STATUSES:
@@ -389,30 +401,26 @@ class CatalogClient:
         renter_name: str,
         renter_email: Optional[str] = None,
         lamport_clock: Optional[int] = None,
+        renter_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Reserva atômica de exemplar via SQS ou HTTP com propagação de Lamport, Retry, Failover e Circuit Breaker."""
         clk = lamport_clock if lamport_clock is not None else get_lamport_time()
-        if self.use_sqs:
-            logger.info(f"Disparando reserva atômica via SQS: Jogo={game_id}, Rental={rental_id}, Clock={clk}")
-            return await self._execute_with_resilience(
-                f"sqs:reserve:{game_id}",
-                lambda _attempt: self._send_and_wait("reserve", {
-                    "game_id": game_id,
-                    "rental_id": rental_id,
-                    "renter_name": renter_name,
-                    "renter_email": renter_email,
-                    "lamport_clock": clk,
-                }),
-            )
-
-        path = f"/games/{game_id}/reserve"
-        headers = self._http_headers(clk, include_json=True)
         payload = {
             "rental_id": rental_id,
             "renter_name": renter_name,
             "renter_email": renter_email,
+            "renter_id": renter_id,
             "lamport_clock": clk,
         }
+        if self.use_sqs:
+            logger.info(f"Disparando reserva atômica via SQS: Jogo={game_id}, Rental={rental_id}, Clock={clk}")
+            return await self._execute_with_resilience(
+                f"sqs:reserve:{game_id}",
+                lambda _attempt: self._send_and_wait("reserve", {"game_id": game_id, **payload}),
+            )
+
+        path = f"/games/{game_id}/reserve"
+        headers = self._http_headers(clk, include_json=True)
 
         async def _call(_attempt: int) -> Dict[str, Any]:
             logger.info(f"Disparando reserva atômica S2S: POST {path} (Rental={rental_id}, Clock={clk})")
@@ -430,6 +438,14 @@ class CatalogClient:
                 clk_resp = int(resp_clock) if resp_clock and resp_clock.isdigit() else None
                 logger.warning(f"Conflito 409 reportado pelo catálogo para jogo {game_id}: {err_detail}")
                 raise GameConflictError(err_detail, lamport_clock=clk_resp)
+            elif response.status_code == 403:
+                body = response.json()
+                err_detail = body.get("detail", "Operação negada pelo catalog-service.")
+                resp_clock = response.headers.get("X-Lamport-Clock")
+                clk_resp = int(resp_clock) if resp_clock and resp_clock.isdigit() else None
+                if body.get("error_code") == "SELF_RENTAL" or response.headers.get("X-Error-Code") == "SELF_RENTAL":
+                    raise SelfRentalError(err_detail, lamport_clock=clk_resp)
+                raise CatalogCommunicationError("Erro inesperado no catálogo: status 403")
             elif response.status_code == 404:
                 err_detail = response.json().get("detail", f"Jogo com ID {game_id} não encontrado.")
                 logger.warning(f"Jogo {game_id} não encontrado no catálogo: 404 Not Found")
@@ -533,7 +549,7 @@ class CatalogClient:
 
         url = f"{self.base_url}/games/{game_id}/status"
         await naming.resolve_async(self.base_url)
-        headers = {"X-Lamport-Clock": str(clk)}
+        headers = self._http_headers(clk, include_json=True)
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 response = await client.patch(url, json={"status": new_status}, headers=headers)

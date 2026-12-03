@@ -4,6 +4,7 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 import naming
+from security_validators import SafeEmail, SafeStr
 
 class RentalStatus(str, Enum):
     CONFIRMED = "CONFIRMED"
@@ -11,10 +12,10 @@ class RentalStatus(str, Enum):
     COMPLETED = "COMPLETED"
 
 class RentalCreateRequest(BaseModel):
-    renter_name: str = Field(..., min_length=1, example="João da Silva")
-    renter_email: str = Field(..., min_length=3, example="joao.silva@exemplo.com")
+    renter_name: SafeStr = Field(..., min_length=1, max_length=100, example="João da Silva")
+    renter_email: SafeEmail = Field(..., example="joao.silva@exemplo.com")
     game_id: int = Field(..., gt=0, example=1)
-    rental_days: int = Field(..., gt=0, le=365, example=3)
+    rental_days: int = Field(..., ge=1, le=30, example=3)
     lamport_clock: Optional[int] = Field(None, ge=0, description="Relógio de Lamport opcional enviado no payload")
 
 class RentalResponse(BaseModel):
