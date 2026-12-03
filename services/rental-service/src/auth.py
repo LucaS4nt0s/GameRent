@@ -60,7 +60,16 @@ class User:
         return ADMIN_GROUP in self.groups
 
 
+def _audit_security(event_type: str, detail: str, status_code: int, actor: Optional[str] = None) -> None:
+    try:
+        import observability
+        observability.audit_security_event(event_type, detail, status_code, actor=actor)
+    except Exception:
+        logger.warning(f"[SECURITY_AUDIT] event={event_type} status={status_code} detail=\"{detail}\"")
+
+
 def _unauthorized(detail: str) -> HTTPException:
+    _audit_security("auth_unauthorized", detail, status.HTTP_401_UNAUTHORIZED)
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
@@ -162,6 +171,7 @@ def require_admin(
         return None
     if user is None:
         raise _unauthorized("Entre com uma conta de administrador.")
+    _audit_security("auth_forbidden", "Acesso restrito a administradores.", status.HTTP_403_FORBIDDEN, actor=user.email)
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Acesso restrito a administradores.")
 
 
@@ -178,7 +188,19 @@ def require_service_or_admin(
     user = _user_from_header(authorization)
     if user is not None and user.is_admin:
         return
+    _audit_security("service_token_invalid", "Rota interna entre serviços.", status.HTTP_403_FORBIDDEN)
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Rota interna entre serviços.")
+
+
+def require_metrics_access(
+    authorization: Optional[str] = Header(default=None),
+    x_service_token: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> None:
+    """Protege GET /metrics: aceita X-Service-Token válido ou credencial administrativa."""
+    if _secret_matches(x_service_token, SERVICE_TOKEN):
+        return
+    require_admin(authorization=authorization, x_admin_token=x_admin_token)
 
 
 def cors_settings() -> dict:
@@ -195,6 +217,6 @@ def cors_settings() -> dict:
         "allow_origins": origins,
         "allow_credentials": False,
         "allow_methods": ["GET", "POST", "PATCH", "OPTIONS"],
-        "allow_headers": ["Authorization", "Content-Type", "X-Lamport-Clock", "X-Admin-Token"],
-        "expose_headers": ["X-Lamport-Clock", "X-Consistency-Mode", "X-DB-Read-Latency-Ms", "X-Served-By-Node"],
+        "allow_headers": ["Authorization", "Content-Type", "X-Lamport-Clock", "X-Admin-Token", "X-Request-ID"],
+        "expose_headers": ["X-Lamport-Clock", "X-Consistency-Mode", "X-DB-Read-Latency-Ms", "X-Served-By-Node", "X-Request-ID"],
     }
