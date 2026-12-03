@@ -23,6 +23,7 @@ from models import (
     GameReleaseRequest,
     GameReserveRequest,
     GameStatus,
+    GameUpdateRequest,
     SafeUF,
     StatusUpdatePayload,
 )
@@ -151,12 +152,18 @@ def _get_ddb_table():
     global _games_db_loaded
     table = repository.table
     if table is not None and not _games_db_loaded:
-        _games_db_loaded = True
-        for it in repository.scan_items(consistent=False):
-            try:
-                GAMES_DB[int(it["id"])] = Game(**it)
-            except Exception:
-                pass
+        try:
+            loaded = {}
+            for it in repository.scan_items(consistent=False):
+                try:
+                    loaded[int(it["id"])] = Game(**it)
+                except Exception:
+                    pass
+            GAMES_DB.clear()
+            GAMES_DB.update(loaded)
+            _games_db_loaded = True
+        except Exception:
+            pass
     return table
 
 
@@ -211,6 +218,8 @@ def _get_game_for_mutation(game_id: int) -> Optional[Game]:
                 game = Game(**item)
                 GAMES_DB[game_id] = game
                 return game
+            GAMES_DB.pop(game_id, None)
+            return None
         except Exception as exc:
             logger.warning(f"Erro ao sincronizar jogo {game_id} do DynamoDB: {exc}")
     return GAMES_DB.get(game_id)
@@ -223,6 +232,10 @@ def _read_games(consistency: ConsistencyMode) -> tuple[list[Game], float]:
         try:
             items = repository.scan_items(consistent=(consistency == "strong"))
             games = sorted((Game(**it) for it in items), key=lambda g: g.id)
+            if consistency == "strong":
+                with _lock:
+                    GAMES_DB.clear()
+                    GAMES_DB.update({g.id: g for g in games})
             return games, round((time.perf_counter() - t0) * 1000, 3)
         except Exception as exc:
             logger.warning(f"Falha ao ler catálogo no DynamoDB: {exc}")
@@ -235,7 +248,14 @@ def _read_game(game_id: int, consistency: ConsistencyMode) -> tuple[Optional[Gam
     if table is not None:
         try:
             item = repository.get_item(game_id, consistent=(consistency == "strong"))
-            return (Game(**item) if item else None), round((time.perf_counter() - t0) * 1000, 3)
+            latency_ms = round((time.perf_counter() - t0) * 1000, 3)
+            if item:
+                game = Game(**item)
+                GAMES_DB[game_id] = game
+                return game, latency_ms
+            if consistency == "strong":
+                GAMES_DB.pop(game_id, None)
+            return None, latency_ms
         except Exception as exc:
             logger.warning(f"Falha ao ler jogo {game_id} no DynamoDB: {exc}")
     return GAMES_DB.get(game_id), round((time.perf_counter() - t0) * 1000, 3)
@@ -248,6 +268,35 @@ def _set_read_headers(response: Response, consistency: ConsistencyMode, latency_
     return {"consistency_mode": consistency, "db_read_latency_ms": latency_ms, "served_by_node": NODE_URN}
 
 
+def _resolve_actor(
+    authorization: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> tuple[Optional[auth.User], bool]:
+    if auth.verify_admin_token(x_admin_token):
+        return auth.optional_user(authorization=authorization), True
+    user = auth.require_user(authorization=authorization)
+    return user, bool(user and user.is_admin)
+
+
+def _can_see_maintenance(
+    g: Game,
+    *,
+    owner_id: Optional[str],
+    include_maintenance: bool,
+    status_filter: Optional[GameStatus],
+    user: Optional[auth.User],
+    is_admin: bool,
+) -> bool:
+    wants_maintenance = include_maintenance or status_filter == GameStatus.MAINTENANCE or bool(owner_id)
+    if not wants_maintenance:
+        return False
+    if is_admin:
+        return True
+    if auth.AUTH_PROVIDER == "cognito":
+        return user is not None and g.owner_id == user.sub
+    return bool(owner_id and g.owner_id == owner_id)
+
+
 def _matches(
     g: Game,
     status_filter: Optional[GameStatus],
@@ -255,7 +304,20 @@ def _matches(
     owner_id: Optional[str],
     city: Optional[str] = None,
     uf: Optional[str] = None,
+    *,
+    include_maintenance: bool = False,
+    user: Optional[auth.User] = None,
+    is_admin: bool = False,
 ) -> bool:
+    if g.status == GameStatus.MAINTENANCE and not _can_see_maintenance(
+        g,
+        owner_id=owner_id,
+        include_maintenance=include_maintenance,
+        status_filter=status_filter,
+        user=user,
+        is_admin=is_admin,
+    ):
+        return False
     return (
         (not status_filter or g.status == status_filter)
         and (not category or g.category.lower() == category.strip().lower())
@@ -395,7 +457,20 @@ def create_game(
                 )
             GAMES_DB[game.id] = game
     logger.info(f"[LAMPORT={clock}] Novo jogo cadastrado: ID={game.id}, URN={game.urn}")
-    return GamePublicResponse(**game.model_dump(), served_by_node=NODE_URN)
+    return _post_mutation_response(response, game.id, game)
+
+
+def _post_mutation_response(response: Response, game_id: int, fallback):
+    if _get_ddb_table() is not None:
+        read_back, latency_ms = _read_game(game_id, "strong")
+        meta = _set_read_headers(response, "strong", latency_ms)
+        if read_back is not None:
+            return GamePublicResponse(**read_back.model_dump(), **meta)
+    else:
+        meta = _set_read_headers(response, "strong", 0.0)
+    if isinstance(fallback, Game):
+        return GamePublicResponse(**fallback.model_dump(), **meta)
+    return {**fallback, **meta}
 
 
 @app.get("/games", response_model=List[GamePublicResponse], tags=["Catálogo"])
@@ -406,15 +481,29 @@ def list_games(
     owner_id: Optional[SafeStr] = Query(None, max_length=128),
     city: Optional[SafeStr] = Query(None, min_length=1, max_length=100),
     uf: Optional[SafeUF] = Query(None),
+    include_maintenance: bool = Query(False),
     consistency: ConsistencyMode = "strong",
+    user: Optional[auth.User] = Depends(auth.optional_user),
+    x_admin_token: Optional[str] = Header(default=None),
 ):
-    """FA-02: Lista jogos com filtros opcionais e seletor de consistência, omitindo coordenadas de GPS."""
+    """FA-02 / FA-07: Lista jogos com filtros opcionais, ocultando MAINTENANCE da vitrine pública."""
+    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
     games, latency_ms = _read_games(consistency)
     meta = _set_read_headers(response, consistency, latency_ms)
     return [
         GamePublicResponse(**g.model_dump(), **meta)
         for g in games
-        if _matches(g, status_filter, category, owner_id, city=city, uf=uf)
+        if _matches(
+            g,
+            status_filter,
+            category,
+            owner_id,
+            city=city,
+            uf=uf,
+            include_maintenance=include_maintenance,
+            user=user,
+            is_admin=is_admin,
+        )
     ]
 
 
@@ -430,16 +519,30 @@ def list_nearby_games(
     owner_id: Optional[SafeStr] = Query(None, max_length=128),
     city: Optional[SafeStr] = Query(None, min_length=1, max_length=100),
     uf: Optional[SafeUF] = Query(None),
+    include_maintenance: bool = Query(False),
     consistency: ConsistencyMode = "strong",
+    user: Optional[auth.User] = Depends(auth.optional_user),
+    x_admin_token: Optional[str] = Header(default=None),
 ):
-    """FA-02 / FA-06: Calcula distância Haversine aplicando interseção dupla de raios (locatário e locador)."""
+    """FA-02 / FA-06 / FA-07: Calcula Haversine com interseção dupla de raios, ocultando MAINTENANCE."""
+    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
     effective_max_km = max_km if max_km is not None else (radius_km if radius_km is not None else 10.0)
     games, latency_ms = _read_games(consistency)
     meta = _set_read_headers(response, consistency, latency_ms)
     results = [
         GameNearbyResponse(**g.model_dump(), **meta, distance_km=dist)
         for g in games
-        if _matches(g, status_filter, category, owner_id, city=city, uf=uf)
+        if _matches(
+            g,
+            status_filter,
+            category,
+            owner_id,
+            city=city,
+            uf=uf,
+            include_maintenance=include_maintenance,
+            user=user,
+            is_admin=is_admin,
+        )
         and (dist := calculate_haversine_distance(lat, lon, g.latitude, g.longitude)) <= effective_max_km
         and dist <= g.max_radius_km
     ]
@@ -490,6 +593,7 @@ def _core_update_status(
     new_status: GameStatus,
     clock: int,
     user: Optional[auth.User] = None,
+    is_admin: bool = False,
 ) -> dict:
     with _lock:
         game = _get_game_for_mutation(game_id)
@@ -497,7 +601,7 @@ def _core_update_status(
             logger.warning(f"Jogo ID={game_id} não encontrado para atualização de status.")
             return {"status": 404, "detail": f"Jogo com ID {game_id} não encontrado no catálogo.", "lamport_clock": clock}
 
-        if user is not None and not user.is_admin and game.owner_id != user.sub:
+        if not is_admin and user is not None and game.owner_id != user.sub:
             return {
                 "status": 403,
                 "detail": "Só o dono do anúncio pode alterar o status deste jogo.",
@@ -516,24 +620,30 @@ def _core_update_status(
             }
 
         expected_version = game.version
-        game.status = new_status
-        game.version += 1
-        game.lamport_clock = clock
-        game.updated_at = datetime.now(timezone.utc).isoformat()
+        updated = game.model_copy(
+            update={
+                "status": new_status,
+                "version": expected_version + 1,
+                "lamport_clock": clock,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
 
         table = _get_ddb_table()
         if table is not None:
             # Controle otimista: só grava se ninguém (outra réplica, uma reserva) mudou o item
             # desde a leitura forte acima. Sem isso, o put_item sobrescreve uma reserva concorrente.
             try:
-                repository.put_game(game, condition={
-                    "ConditionExpression": "#v = :expected",
+                repository.put_game(updated, condition={
+                    "ConditionExpression": "attribute_exists(id) AND #v = :expected",
                     "ExpressionAttributeNames": {"#v": "version"},
                     "ExpressionAttributeValues": {":expected": expected_version},
                 })
             except Exception as exc:
-                _get_game_for_mutation(game_id)  # descarta a mudança local e recarrega o estado real
+                current = _get_game_for_mutation(game_id)
                 if is_conditional_failure(exc):
+                    if current is None:
+                        return {"status": 404, "detail": f"Jogo com ID {game_id} não encontrado no catálogo.", "lamport_clock": clock}
                     logger.warning(f"[LAMPORT={clock}] Conflito 409: jogo ID={game_id} mudou durante a atualização de status")
                     return {
                         "status": 409,
@@ -546,7 +656,8 @@ def _core_update_status(
                     "detail": "Serviço de persistência temporariamente indisponível.",
                     "lamport_clock": clock,
                 }
-    return {"status": 200, "data": GamePublicResponse(**game.model_dump(), served_by_node=NODE_URN).model_dump(), "lamport_clock": clock}
+        GAMES_DB[game_id] = updated
+    return {"status": 200, "data": GamePublicResponse(**updated.model_dump(), served_by_node=NODE_URN).model_dump(), "lamport_clock": clock}
 
 
 @app.patch("/games/{game_id}/status", response_model=GamePublicResponse, tags=["Catálogo"])
@@ -555,7 +666,7 @@ def update_game_status(
     payload: StatusUpdatePayload,
     response: Response,
     x_lamport_clock: Optional[int] = Header(default=None),
-    user: Optional[auth.User] = Depends(auth.require_user),
+    actor: tuple[Optional[auth.User], bool] = Depends(_resolve_actor),
 ):
     """
     FA-05: Atualiza o status do jogo (bloqueia com 409 Conflict se estiver RENTED
@@ -563,11 +674,156 @@ def update_game_status(
     """
     clock = tick_lamport(x_lamport_clock)
     response.headers["X-Lamport-Clock"] = str(clock)
+    user, is_admin = actor
     logger.info(f"[LAMPORT={clock}] Atualização de status do jogo ID={game_id} para {payload.status.value}")
-    res = _core_update_status(game_id, payload.status, clock, user=user)
+    res = _core_update_status(game_id, payload.status, clock, user=user, is_admin=is_admin)
     if res["status"] != 200:
         raise HTTPException(status_code=res["status"], detail=res["detail"])
-    return res["data"]
+    return _post_mutation_response(response, game_id, res["data"])
+
+
+def _core_update_game(
+    game_id: int,
+    payload: GameUpdateRequest,
+    clock: int,
+    user: Optional[auth.User] = None,
+    is_admin: bool = False,
+) -> dict:
+    with _lock:
+        game = _get_game_for_mutation(game_id)
+        if game is None:
+            return {"status": 404, "detail": f"Jogo com ID {game_id} não encontrado no catálogo.", "lamport_clock": clock}
+
+        if not is_admin and user is not None and game.owner_id != user.sub:
+            return {
+                "status": 403,
+                "detail": "Só o dono do anúncio pode editar este jogo.",
+                "lamport_clock": clock,
+            }
+
+        if payload.version is not None and payload.version != game.version:
+            return {
+                "status": 409,
+                "detail": f"Conflito de versão no jogo '{game.title}': versão atual é {game.version}, recebida {payload.version}.",
+                "lamport_clock": clock,
+            }
+
+        expected_version = game.version
+        fields = payload.model_fields_set - {"version"}
+        merged = game.model_dump()
+        for field_name in fields:
+            merged[field_name] = getattr(payload, field_name)
+        if "latitude" in fields:
+            if "city" not in fields or merged.get("city") is None:
+                merged["city"] = ""
+            if "uf" not in fields or merged.get("uf") is None:
+                merged["uf"] = ""
+        merged["version"] = expected_version + 1
+        merged["lamport_clock"] = clock
+        merged["updated_at"] = datetime.now(timezone.utc).isoformat()
+        updated = Game(**merged)
+
+        table = _get_ddb_table()
+        if table is not None:
+            try:
+                repository.put_game(updated, condition={
+                    "ConditionExpression": "attribute_exists(id) AND #v = :expected",
+                    "ExpressionAttributeNames": {"#v": "version"},
+                    "ExpressionAttributeValues": {":expected": expected_version},
+                })
+            except Exception as exc:
+                current = _get_game_for_mutation(game_id)
+                if is_conditional_failure(exc):
+                    if current is None:
+                        return {"status": 404, "detail": f"Jogo com ID {game_id} não encontrado no catálogo.", "lamport_clock": clock}
+                    return {
+                        "status": 409,
+                        "detail": f"O jogo '{game.title}' foi alterado por outra operação; atualize e tente novamente.",
+                        "lamport_clock": clock,
+                    }
+                logger.error(f"Falha ao atualizar o jogo {game_id} no DynamoDB: {exc}")
+                return {
+                    "status": 503,
+                    "detail": "Serviço de persistência temporariamente indisponível.",
+                    "lamport_clock": clock,
+                }
+        GAMES_DB[game_id] = updated
+    return {"status": 200, "data": GamePublicResponse(**updated.model_dump(), served_by_node=NODE_URN).model_dump(), "lamport_clock": clock}
+
+
+@app.put("/games/{game_id}", response_model=GamePublicResponse, tags=["Catálogo"])
+@app.patch("/games/{game_id}", response_model=GamePublicResponse, tags=["Catálogo"])
+def update_game(
+    game_id: int,
+    payload: GameUpdateRequest,
+    response: Response,
+    x_lamport_clock: Optional[int] = Header(default=None),
+    actor: tuple[Optional[auth.User], bool] = Depends(_resolve_actor),
+):
+    """FA-07: Atualiza dados do anúncio pelo dono (ou admin) com controle otimista."""
+    clock = tick_lamport(x_lamport_clock)
+    response.headers["X-Lamport-Clock"] = str(clock)
+    user, is_admin = actor
+    logger.info(f"[LAMPORT={clock}] Edição do jogo ID={game_id}")
+    res = _core_update_game(game_id, payload, clock, user=user, is_admin=is_admin)
+    if res["status"] != 200:
+        raise HTTPException(status_code=res["status"], detail=res["detail"])
+    return _post_mutation_response(response, game_id, res["data"])
+
+
+@app.delete("/games/{game_id}", status_code=status.HTTP_204_NO_CONTENT, response_class=Response, tags=["Catálogo"])
+def delete_game(
+    game_id: int,
+    x_lamport_clock: Optional[int] = Header(default=None),
+    actor: tuple[Optional[auth.User], bool] = Depends(_resolve_actor),
+):
+    """FA-07: Exclui o anúncio do dono (ou admin), bloqueando com 409 se estiver RENTED."""
+    clock = tick_lamport(x_lamport_clock)
+    user, is_admin = actor
+    with _lock:
+        game = _get_game_for_mutation(game_id)
+        if game is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Jogo com ID {game_id} não encontrado no catálogo.",
+            )
+        if not is_admin and user is not None and game.owner_id != user.sub:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Só o dono do anúncio pode excluir este jogo.",
+            )
+        if game.status == GameStatus.RENTED:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Não é possível excluir o jogo '{game.title}' enquanto estiver alugado.",
+            )
+        table = _get_ddb_table()
+        if table is not None:
+            try:
+                repository.delete_game_if_not_rented(game_id)
+            except Exception as exc:
+                current = _get_game_for_mutation(game_id)
+                if is_conditional_failure(exc):
+                    if current is None:
+                        raise HTTPException(
+                            status_code=status.HTTP_404_NOT_FOUND,
+                            detail=f"Jogo com ID {game_id} não encontrado no catálogo.",
+                        )
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Não é possível excluir o jogo '{current.title}' enquanto estiver alugado.",
+                    )
+                logger.error(f"Falha ao excluir jogo {game_id} no DynamoDB: {exc}")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Serviço de persistência temporariamente indisponível.",
+                )
+        GAMES_DB.pop(game_id, None)
+    logger.info(f"[LAMPORT={clock}] Jogo ID={game_id} excluído do catálogo.")
+    return Response(
+        status_code=status.HTTP_204_NO_CONTENT,
+        headers={"X-Lamport-Clock": str(clock), "X-Served-By-Node": NODE_URN},
+    )
 
 
 def _core_reserve(
