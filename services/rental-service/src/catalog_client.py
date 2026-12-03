@@ -12,6 +12,7 @@ import httpx
 
 import auth
 import naming
+import observability
 from lamport_clock import get_lamport_time
 from resilience import CircuitBreaker, CircuitBreakerOpenError, retry_async
 
@@ -100,6 +101,9 @@ class CatalogClient:
     @staticmethod
     def _http_headers(clk: int, include_json: bool = False) -> Dict[str, str]:
         headers: Dict[str, str] = {"X-Lamport-Clock": str(clk)}
+        req_id = observability.get_request_id()
+        if req_id and req_id != "-":
+            headers["X-Request-ID"] = req_id
         if include_json:
             headers["Content-Type"] = "application/json"
         if auth.SERVICE_TOKEN:
@@ -160,6 +164,7 @@ class CatalogClient:
                 if response.status_code in TRANSIENT_HTTP_STATUSES:
                     last_error = f"HTTP {response.status_code} em {url}"
                     if idx + 1 < total:
+                        observability.metrics.record_failover()
                         logger.warning(
                             f"[FAILOVER] Réplica {url} respondeu {response.status_code}; "
                             f"acionando failover para {self.target_urls[idx + 1]}"
@@ -171,6 +176,7 @@ class CatalogClient:
             except httpx.RequestError as exc:
                 last_error = f"{type(exc).__name__} em {url}: {exc}"
                 if idx + 1 < total:
+                    observability.metrics.record_failover()
                     logger.warning(
                         f"[FAILOVER] Falha de rede em {url} ({exc}); "
                         f"acionando failover para {self.target_urls[idx + 1]}"
@@ -332,6 +338,7 @@ class CatalogClient:
 
         msg_body = {
             "correlation_id": corr_id,
+            "request_id": observability.get_request_id(),
             "reply_to": self.resp_queue_url,
             "action": action,
             "payload": payload,
