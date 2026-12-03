@@ -96,9 +96,9 @@ function distanceKm(aLat, aLon, bLat, bLon) {
 }
 
 // Cidade da tabela mais próxima de uma posição de GPS (só para exibir "perto de Campinas").
-export function nearestCity(lat, lon) {
+export function nearestCity(lat, lon, cities = CITIES) {
   let best = null
-  for (const city of CITIES) {
+  for (const city of cities) {
     const d = distanceKm(lat, lon, city.lat, city.lon)
     if (!best || d < best.d) best = { city, d }
   }

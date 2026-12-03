@@ -6,11 +6,14 @@ import Header from './components/Header.jsx'
 import RentModal from './components/RentModal.jsx'
 import { useUserLocation } from './utils/location.js'
 import { brl, displayTitle } from './utils/format.js'
-import { navigate, useRoute } from './router.js'
-import Account from './pages/Account.jsx'
+import { here, loginPath, navigate, safeNext, useRoute } from './router.js'
+import { isOwner } from './utils/ownership.js'
+import Account, { ACCOUNT_SECTIONS } from './pages/Account.jsx'
 import Admin from './pages/Admin.jsx'
+import GameDetail from './pages/GameDetail.jsx'
 import Home from './pages/Home.jsx'
 import Login from './pages/Login.jsx'
+import NotFound from './pages/NotFound.jsx'
 
 export default function App() {
   return (
@@ -78,29 +81,44 @@ function Shell() {
     }
   }
 
-  // Volta para o aluguel pendente depois do login
+  // Volta para o aluguel pendente depois do login, na mesma tela onde ele começou (catálogo ou #/jogo/:id)
   useEffect(() => {
-    if (!user) return
+    if (!user || path === '/entrar') return
     try {
       const pending = JSON.parse(sessionStorage.getItem('jogai.pendingRent') || 'null')
-      if (pending && path === '/') {
+      if (pending && (pending.from || '/').split('?')[0] === path) {
         sessionStorage.removeItem('jogai.pendingRent')
-        setRenting(pending)
+        if (isOwner(pending.game, user)) notify('Esse anúncio é seu: não dá para alugar o próprio jogo.', 'error')
+        else setRenting(pending.game)
       }
     } catch {
       // ignora
     }
-  }, [user, path])
+  }, [user, path, notify])
+
+  function startRent(game) {
+    if (isOwner(game, user)) {
+      notify('Esse anúncio é seu: gerencie em Meus jogos.', 'error')
+      return
+    }
+    setRenting(game)
+  }
 
   async function confirmRent(days) {
     if (!user) {
+      const from = here()
       try {
-        sessionStorage.setItem('jogai.pendingRent', JSON.stringify(renting))
+        sessionStorage.setItem('jogai.pendingRent', JSON.stringify({ game: renting, from }))
       } catch {
         // ignora
       }
       setRenting(null)
-      navigate('/entrar?next=/')
+      navigate(loginPath(from))
+      return
+    }
+    if (isOwner(renting, user)) {
+      setRenting(null)
+      notify('Esse anúncio é seu: não dá para alugar o próprio jogo.', 'error')
       return
     }
     setBusy(true)
@@ -126,14 +144,29 @@ function Shell() {
   let page
   let variant = 'light'
   if (path === '/entrar') {
-    page = user ? <Redirect to={params.get('next') || '/'} /> : <Login next={params.get('next') || '/'} />
-  } else if (path.startsWith('/conta')) {
+    const next = safeNext(params.get('next'))
+    page = user ? <Redirect to={next} /> : <Login next={next} />
+  } else if (path === '/conta' || path.startsWith('/conta/')) {
     const section = path.split('/')[2] || 'locacoes'
-    page = user ? <Account section={section} notify={notify} /> : <Redirect to={`/entrar?next=${path}`} />
+    if (!ACCOUNT_SECTIONS.includes(section) || path.split('/').length > 3) page = <NotFound />
+    else page = user ? <Account section={section} notify={notify} onChanged={() => setRefreshKey((k) => k + 1)} /> : <Redirect to={loginPath(path)} />
+  } else if (/^\/jogo\/[^/]+$/.test(path)) {
+    page = (
+      <GameDetail
+        id={decodeURIComponent(path.split('/')[2])}
+        user={user}
+        loc={loc}
+        refreshKey={refreshKey}
+        myRentals={myRentals}
+        onRent={startRent}
+        onReturn={giveBack}
+        returning={returning}
+      />
+    )
   } else if (path === '/admin') {
     variant = 'admin'
     page = !user ? (
-      <Redirect to="/entrar?next=/admin" />
+      <Redirect to={loginPath('/admin')} />
     ) : user.isAdmin ? (
       <Admin notify={notify} />
     ) : (
@@ -145,17 +178,20 @@ function Shell() {
         </a>
       </main>
     )
-  } else {
+  } else if (path === '/') {
     page = (
       <Home
         loc={loc}
-        onRent={setRenting}
+        user={user}
+        onRent={startRent}
         refreshKey={refreshKey}
         myRentals={myRentals}
         onReturn={giveBack}
         returning={returning}
       />
     )
+  } else {
+    page = <NotFound />
   }
 
   return (
@@ -163,7 +199,7 @@ function Shell() {
       <Header
         user={user}
         withYou={myRentals.length}
-        cityLabel={loc.location.label}
+        cityLabel={loc.needsChoice ? 'Escolha sua cidade' : loc.location.label}
         onLogout={() => {
           navigate('/')
           setTimeout(logout, 0)
