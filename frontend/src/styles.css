@@ -2648,3 +2648,143 @@ button:disabled {
     animation: none;
   }
 }
+
+/* ---------- Laboratório Entrega 4 (issue #53) ---------- */
+.lab-title {
+  font-size: 20px;
+  margin: 8px 0 4px;
+}
+.lab-replicas,
+.lab-metrics {
+  margin-bottom: 16px;
+}
+.lab-replicas code {
+  background: #262d33;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.replica-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px;
+  margin: 16px 0;
+}
+.replica {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  border: 1px solid #262d33;
+  border-radius: 12px;
+  padding: 12px 14px;
+  transition: border-color 0.3s, background 0.3s;
+}
+.replica > div {
+  display: grid;
+  gap: 2px;
+}
+.replica .dot {
+  margin-top: 6px;
+}
+.replica.up {
+  border-color: rgba(79, 138, 99, 0.6);
+}
+.replica.down {
+  border-color: rgba(210, 73, 42, 0.7);
+  background: rgba(210, 73, 42, 0.08);
+}
+.hit-strip {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-height: 18px;
+}
+.hit-strip i {
+  width: 14px;
+  height: 18px;
+  border-radius: 4px;
+  background: #3a434b;
+}
+.hit-strip i.n0 {
+  background: var(--brick);
+}
+.hit-strip i.n1 {
+  background: #4f8a63;
+}
+.hit-strip i.n2 {
+  background: #c9a227;
+}
+.hit-strip i.n3 {
+  background: #5b7fb5;
+}
+.hit-strip i.err {
+  background: repeating-linear-gradient(45deg, #3a434b 0 3px, #8c979f 3px 5px);
+}
+.cb-state {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 700;
+  font-size: 22px;
+  padding: 6px 14px;
+  border-radius: 10px;
+  margin: 10px 0 4px;
+  background: #262d33;
+}
+.cb-state.CLOSED {
+  color: #7fcf98;
+  background: rgba(79, 138, 99, 0.18);
+}
+.cb-state.OPEN {
+  color: #ff8a6e;
+  background: rgba(210, 73, 42, 0.2);
+}
+.cb-state.HALF_OPEN {
+  color: #f0cf6a;
+  background: rgba(201, 162, 39, 0.18);
+}
+.cb-log {
+  list-style: none;
+  padding: 0;
+  margin: 12px 0 0;
+  font-size: 12px;
+  display: grid;
+  gap: 4px;
+}
+.stat-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 12px 0;
+}
+.stat {
+  display: grid;
+  min-width: 88px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #222930;
+}
+.stat b {
+  font-size: 20px;
+}
+.stat span {
+  font-size: 12px;
+  color: #8c979f;
+}
+.stat.warn b {
+  color: #ff8a6e;
+}
+.queue-table {
+  margin-top: 8px;
+}
+.queue-table tr.dlq-alert td {
+  color: #ff8a6e;
+  font-weight: 700;
+}
+.sec-block + .sec-block {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid #262d33;
+}
+.lab-tests {
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+}

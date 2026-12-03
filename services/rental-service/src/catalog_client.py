@@ -135,8 +135,13 @@ class CatalogClient:
         except _TransientCatalogError as exc:
             self.circuit_breaker.record_failure(str(exc))
             raise
-        except (GameConflictError, GameNotFoundError, CatalogCommunicationError):
-            # Erros determinísticos de negócio (409, 404, 401, 403, 422) não indicam falha de disponibilidade
+        except (GameConflictError, GameNotFoundError):
+            # 404/409 são respostas de negócio: o catálogo está no ar e respondeu. Conta como sucesso
+            # para o Circuit Breaker, senão um disjuntor em HALF_OPEN nunca voltaria a CLOSED com elas.
+            self.circuit_breaker.record_success()
+            raise
+        except CatalogCommunicationError:
+            # Outros erros determinísticos (401, 403, 422) não indicam falha de disponibilidade
             raise
 
     async def _http_request_with_failover(
