@@ -194,7 +194,7 @@ def cors_settings() -> dict:
     return {
         "allow_origins": origins,
         "allow_credentials": False,
-        "allow_methods": ["GET", "POST", "PATCH", "OPTIONS"],
+        "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         "allow_headers": ["Authorization", "Content-Type", "X-Lamport-Clock", "X-Admin-Token"],
         "expose_headers": ["X-Lamport-Clock", "X-Consistency-Mode", "X-DB-Read-Latency-Ms", "X-Served-By-Node"],
     }
