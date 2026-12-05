@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from enum import Enum
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import naming
 from security_validators import SafeEmail, SafeStr
@@ -24,6 +24,8 @@ class RentalResponse(BaseModel):
     game_id: int
     game_urn: str = ""
     game_title: str
+    owner_id: str = ""
+    owner_name: str = ""
     renter_name: str
     renter_email: str
     rental_days: int
@@ -34,6 +36,11 @@ class RentalResponse(BaseModel):
     created_at: str
     returned_at: Optional[str] = None
     served_by_node: str = ""
+
+    @field_validator("owner_id", "owner_name", mode="before")
+    @classmethod
+    def _none_str_to_empty(cls, v):
+        return "" if v is None else v
 
     def model_post_init(self, __context) -> None:
         if not self.urn:
