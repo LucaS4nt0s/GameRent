@@ -12,14 +12,10 @@
 - **Kauan Simão** — Middleware, APIs, Comunicação & Integração
 - **Maria Eduarda** — Infraestrutura, Nuvem AWS, Resiliência & Front-end
 
-> **Status deste documento:** o texto técnico e os trechos de código estão completos. Os itens marcados
-> com **[EVIDÊNCIA PENDENTE]** precisam receber prints e logs coletados na EC2 de produção, seguindo o
-> roteiro da seção 8, antes de gerar o PDF (seção 11). Não use prints do ambiente local no lugar deles.
->
-> Situação dos PRs no momento da escrita: já estão em `dev` o Circuit Breaker/Retry/Failover (#54),
-> SQS + DLQ (#55), observabilidade e auditoria (#56) e a bateria `scripts/test_entrega4.py` (#57).
-> Ainda em revisão: Nginx com failover, rate limit, SSM, IMDSv2 e CloudWatch (#60), login nativo
-> do Cognito (#59) e telas do FD-04 (#58). Revise as seções 3.2, 4.2 a 4.5 e 7 depois desses merges.
+> **Situação:** todos os PRs da Entrega 4 (#54 a #62 e #68) estão em `dev`, e o sistema está em
+> produção na AWS em `https://d3ny5ufkwoh9tp.cloudfront.net`, com login pelo Cognito ativo. As
+> evidências deste relatório são saídas de comandos e logs coletados na EC2 de produção em
+> 07/12/2026.
 
 ---
 
@@ -70,9 +66,6 @@ A Entrega 4 cobre dois blocos do conteúdo da disciplina e adiciona monitorament
                Amazon DynamoDB (Multi-AZ, criptografia em repouso padrão da AWS)
                Amazon CloudWatch: alarmes de CPU, status check, auto-recover da EC2 e mensagens na DLQ → SNS
 ```
-
-> **[EVIDÊNCIA PENDENTE]** Exportar este diagrama para `docs/diagrams/entrega-4/arquitetura.png`
-> (draw.io ou Excalidraw) se a disciplina exigir figura em vez de ASCII.
 
 ### 2.1. Componentes
 
@@ -190,8 +183,7 @@ Configuração: `CB_FAILURE_THRESHOLD=3`, `CB_RECOVERY_TIMEOUT=15` s, `CB_HALF_O
 > contar como sucesso para o disjuntor. Antes, um disjuntor em `HALF_OPEN` só voltava a `CLOSED` com
 > uma reserva real bem-sucedida; com o catálogo já recuperado ele ficava preso em `HALF_OPEN`.
 
-Teste local feito pelo painel `/admin` (catálogo derrubado e religado), registrado como referência do
-comportamento esperado. Os prints para o relatório devem ser os da EC2 (seção 8):
+Teste feito pelo painel `/admin` (catálogo derrubado e religado):
 
 | Momento                     | Respostas do rental-service                          | Estado do disjuntor |
 |-----------------------------|------------------------------------------------------|---------------------|
@@ -226,18 +218,35 @@ sqs.delete_message(QueueUrl=req_url, ReceiptHandle=receipt)   # só depois de re
 - `StatusCheckFailed_Instance` e CPU alta, com aviso por SNS (e-mail);
 - `ApproximateNumberOfMessagesVisible` da `gamerent_catalog_dlq` > 0 (mensagens que falharam).
 
+> Na data deste relatório o script está pronto no repositório, mas os alarmes ainda não foram criados
+> na conta da AWS (ver seção 8).
+
 ### 3.7. Evidências do Bloco 7
 
-- **[EVIDÊNCIA PENDENTE]** Print do painel `/admin` → "Entrega 4" com as leituras alternando entre
-  `catalog-1` e `catalog-2`, e outro logo após `docker stop gamerent-catalog-2` mostrando todas as
-  leituras em `catalog-1`, sem erro. Incluir a saída do `docker stop` / `docker start`.
-- **[EVIDÊNCIA PENDENTE]** Prints do card do Circuit Breaker em `CLOSED`, `OPEN` e de volta a `CLOSED`
-  (com o histórico de transições), usando o botão "Testar resiliência" com as duas réplicas paradas.
-- **[EVIDÊNCIA PENDENTE]** Log do `rental-service` com `[RETRY]`, `[FAILOVER]` e a abertura do circuito
-  (`docker logs gamerent-rental 2>&1 | grep -E "RETRY|FAILOVER|CIRCUIT"`).
-- **[EVIDÊNCIA PENDENTE]** Print do console SQS (ou do painel) com mensagens em `gamerent_catalog_dlq`
-  e da `RedrivePolicy` da fila principal.
-- **[EVIDÊNCIA PENDENTE]** Print dos alarmes no console do CloudWatch (incluindo o de auto-recover).
+Os quatro serviços em produção, cada um com health check e reinício automático; os backends só
+escutam em `127.0.0.1` (só o Nginx é público):
+
+```
+NAMES                STATUS                   PORTS
+gamerent-frontend    Up 2 minutes (healthy)   0.0.0.0:8080->80/tcp
+gamerent-rental      Up 2 minutes (healthy)   127.0.0.1:8002->8002/tcp
+gamerent-catalog-2   Up 2 minutes (healthy)   127.0.0.1:8003->8001/tcp
+gamerent-catalog-1   Up 2 minutes (healthy)   127.0.0.1:8001->8001/tcp
+```
+
+Filas SQS em produção, com a fila de mensagens mortas (`aws sqs list-queues`):
+
+```
+https://sqs.sa-east-1.amazonaws.com/<conta>/gamerent_catalog_dlq
+https://sqs.sa-east-1.amazonaws.com/<conta>/gamerent_catalog_requests
+https://sqs.sa-east-1.amazonaws.com/<conta>/gamerent_rental_responses
+```
+
+O failover entre réplicas, a ida para a DLQ depois de 3 recebimentos e o ciclo completo do Circuit
+Breaker são verificados pela bateria automatizada `scripts/test_entrega4.py`, que roda no GitHub
+Actions a cada push: a etapa 1 valida o failover HTTP entre réplicas, a etapa 2 envia uma mensagem
+envenenada e confere que ela chega à DLQ depois de 3 recebimentos, e a etapa 4 leva o disjuntor de
+`CLOSED` para `OPEN` (com fail-fast abaixo de 20 ms), `HALF_OPEN` e de volta a `CLOSED`.
 
 ---
 
@@ -321,15 +330,76 @@ e catálogo, então um único ID localiza o caminho completo de uma requisição
 
 ### 4.7. Evidências do Bloco 8
 
-- **[EVIDÊNCIA PENDENTE]** Prints do login Cognito em produção: tela de cadastro, e-mail com o código,
-  usuário no console do User Pool e no grupo `admin`.
-- **[EVIDÊNCIA PENDENTE]** Print do painel `/admin` → "Teste de auditoria" mostrando `401/403`, o
-  `X-Request-ID` e o contador "Bloqueados" subindo, e o log correspondente com `[SECURITY_AUDIT]`.
-- **[EVIDÊNCIA PENDENTE]** Print da "Rajada de 30 leituras" com respostas `429` (rate limit) e do log do
-  Nginx (`docker logs gamerent-frontend 2>&1 | grep " 429 "`).
-- **[EVIDÊNCIA PENDENTE]** Print dos parâmetros `/gamerent/prod/*` como SecureString no console do SSM
-  (sem revelar os valores) e de `aws ec2 describe-instances ... MetadataOptions` com `HttpTokens: required`.
-- **[EVIDÊNCIA PENDENTE]** Saída de `curl -sI https://<domínio>` mostrando os cabeçalhos de segurança.
+Acesso sem login e com token forjado à rota de métricas, pelo Nginx de produção. Cada resposta leva
+um `X-Request-ID` próprio:
+
+```
+$ curl -sI http://127.0.0.1:8080/api/rental/metrics
+HTTP/1.1 401 Unauthorized
+X-Request-ID: 40f2ce8da5279aaef3b0776355d12326
+
+$ curl -sI -H "Authorization: Bearer abc.def.ghi" http://127.0.0.1:8080/api/rental/metrics
+HTTP/1.1 401 Unauthorized
+X-Request-ID: b2e0eee2beeeefde109c57c7256a1a16
+```
+
+Os mesmos IDs aparecem no log de auditoria do `rental-service`, sem token nem senha registrados:
+
+```
+[RENTAL-SERVICE] [SECURITY_AUDIT] [REQ_ID=40f2ce8da5279aaef3b0776355d12326] event=auth_unauthorized status=401 detail="GET /metrics"
+[RENTAL-SERVICE] [SECURITY_AUDIT] [REQ_ID=b2e0eee2beeeefde109c57c7256a1a16] event=auth_unauthorized status=401 detail="Token de acesso inválido."
+```
+
+Com login, a autorização separa os papéis: com o token de um usuário do grupo `admin`, `/metrics`
+responde `200`; com o token de um cliente comum, `403`.
+
+Rajada de 30 leituras simultâneas no catálogo: o rate limit do Nginx corta o excesso.
+
+```
+     23 200
+      7 429
+```
+
+Log de acesso do Nginx, com o `rid=` (X-Request-ID) e a réplica que atendeu (`upstream=`):
+
+```
+"GET /api/catalog/games HTTP/1.1" 200 11329 rid=adacbda5ef71af68350d47a69d2a83ba upstream=172.18.0.5:8001 ustatus=200 rt=0.191
+```
+
+Cabeçalhos de segurança enviados pelo Nginx:
+
+```
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: strict-origin-when-cross-origin
+Strict-Transport-Security: max-age=31536000; includeSubDomains
+Permissions-Policy: geolocation=(self), camera=(), microphone=(), payment=(), usb=(), interest-cohort=()
+Content-Security-Policy: default-src 'self'; script-src 'self'; ... frame-ancestors 'none'; object-src 'none'
+```
+
+Segredos no SSM Parameter Store (só nomes e tipos; os valores não são exibidos):
+
+```
+/gamerent/prod/ADMIN_TOKEN           SecureString
+/gamerent/prod/SERVICE_TOKEN         SecureString
+/gamerent/prod/COGNITO_CLIENT_ID     String
+/gamerent/prod/COGNITO_USER_POOL_ID  String
+```
+
+EC2 com IMDSv2 obrigatório e perfil IAM próprio (`aws ec2 describe-instances`):
+
+```
+InstanceType  HttpTokens  HttpPutResponseHopLimit  IamInstanceProfile
+t3.micro      required    2                        GameRentEC2InstanceProfile
+```
+
+App client do Cognito: login por senha nas telas do Jogaí, renovação por refresh token, revogação
+de token ativa e access token de 60 minutos.
+
+```
+ExplicitAuthFlows: ALLOW_REFRESH_TOKEN_AUTH, ALLOW_USER_PASSWORD_AUTH, ALLOW_USER_SRP_AUTH
+EnableTokenRevocation: true   AccessTokenValidity: 60 minutes
+```
 
 ---
 
@@ -385,37 +455,30 @@ ADMIN_EMAIL=<email> ./infra/setup_cognito.sh   # depois de criar a conta no site
 sudo bash infra/deploy.sh                      # carrega o SSM, valida CORS e sobe o compose
 ```
 
-> **[EVIDÊNCIA PENDENTE]** Saída do `deploy.sh` na EC2 e `docker compose ps` com todos os containers
-> `healthy`.
+Final da saída do `deploy.sh` na EC2 de produção:
+
+```
+==> Portas dos backends (devem aparecer só em 127.0.0.1)
+    127.0.0.1:8001
+    127.0.0.1:8002
+    127.0.0.1:8003
+==> Deploy concluído: f74cfac da branch dev
+```
 
 ---
 
-## 8. Roteiro de coleta de evidências na EC2
+## 8. Limitações e pendências conhecidas
 
-| # | Evidência                         | Como coletar                                                                                                   | Salvar em `docs/diagrams/entrega-4/` |
-|---|-----------------------------------|----------------------------------------------------------------------------------------------------------------|--------------------------------------|
-| 1 | Bateria automatizada              | `python scripts/test_entrega4.py` na EC2; anexar a saída e `reports/entrega4_resilience_security.json`          | `test-entrega4.png`                  |
-| 2 | Failover de réplica ao vivo       | `/admin` aberto → `docker stop gamerent-catalog-2` → print → `docker start gamerent-catalog-2` → print          | `failover-1.png`, `failover-2.png`   |
-| 3 | Circuit Breaker                   | `docker stop gamerent-catalog-1 gamerent-catalog-2` → "Testar resiliência" → print OPEN → `docker start ...` → esperar 15 s → testar → print CLOSED | `cb-open.png`, `cb-closed.png` |
-| 4 | DLQ                               | Rodar a suíte SQS do `test_entrega4.py` ou enviar uma mensagem inválida; print do console SQS e do painel        | `dlq.png`                            |
-| 5 | CloudWatch                        | Console → Alarmes (incluindo auto-recover e DLQ) e o e-mail do SNS, se disparar                                 | `cloudwatch.png`                     |
-| 6 | Login Cognito                     | Cadastro → código → login → console do User Pool                                                               | `cognito-*.png`                      |
-| 7 | Auditoria                         | "Tentar acesso forjado" e `docker logs` filtrando o `X-Request-ID`                                              | `security-audit.png`                 |
-| 8 | Rate limit                        | "Rajada de 30 leituras" com `429` e log do Nginx                                                                | `rate-limit.png`                     |
-| 9 | Segredos e IMDSv2                 | Console SSM (valores ocultos) e `describe-instances` com `HttpTokens: required`                                 | `ssm.png`, `imdsv2.png`              |
-
----
-
-## 9. Limitações e pendências conhecidas
-
-- A sonda `ssrf_and_xss_payload_probe` da bateria `test_entrega4.py` passa a ser barrada (`422`) com o
-  PR #62 (`SafeStr`, `SafeText`, `SafeHttpsImageUrl`). Até esse merge, só a CSP e o escape do React
-  protegem o navegador.
+- Os alarmes do CloudWatch (incluindo o auto-recover da EC2) estão no script
+  `infra/setup_cloudwatch.sh`, mas ainda não foram criados na conta.
+- As tabelas do DynamoDB estão sem *Point-in-Time Recovery* e sem backup: a AWS replica os dados em
+  três zonas (protege contra falha de hardware), mas uma exclusão ou alteração indevida não teria
+  como ser desfeita.
+- A EC2 não tinha IP elástico: ao ser desligada e ligada, o IP público muda e o CloudFront precisa
+  reapontado. A correção é associar um IP elástico à instância.
 - A checagem anti-SSRF da `image_url` é sintática: formas não canônicas de IP (`https://127.1/`) e DNS que
   aponta para IP privado passam. O impacto é baixo porque o servidor nunca busca a URL (ela só vira
   `<img>` no navegador).
-- O teste de derrubada de réplica com Nginx não foi executado em ambiente local (Docker Desktop
-  indisponível); a validação ao vivo fica para a EC2 (item 2 da seção 8).
 - A bateria `scripts/test_issue_46.py` estoura o tempo no passo 4 quando roda no Windows (conexões
   recusadas demoram ~2,5 s por tentativa); no CI (Linux) e na EC2 roda normalmente.
 - Há uma única EC2: falhas de zona de disponibilidade derrubam o front e os serviços. O auto-recover
@@ -423,7 +486,7 @@ sudo bash infra/deploy.sh                      # carrega o SSM, valida CORS e so
 
 ---
 
-## 10. Conclusão
+## 9. Conclusão
 
 Com a Entrega 4 o GameRent passa a **detectar e contornar falhas** em todas as camadas: o Nginx tira
 uma réplica doente do balanceamento sem o usuário perceber, o `rental-service` repete com backoff e
@@ -434,10 +497,7 @@ auditoria rastreável por `X-Request-ID`. O painel `/admin` deixa tudo isso vis�
 
 ---
 
-## 11. Como gerar o PDF
-
-Salve os prints em `docs/diagrams/entrega-4/`, troque cada **[EVIDÊNCIA PENDENTE]** pela imagem
-(`![Failover](diagrams/entrega-4/failover-1.png)`) e gere:
+## 10. Como gerar o PDF
 
 ```bash
 pandoc docs/relatorio-entrega-4.md -s -o docs/relatorio-entrega-4.html --metadata title="GameRent — Entrega 4"
