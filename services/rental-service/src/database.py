@@ -53,6 +53,10 @@ def _from_item(item: dict) -> dict:
             item[k] = int(item[k])
     if "returned_at" not in item:
         item["returned_at"] = None
+    if not item.get("owner_id"):
+        item["owner_id"] = ""
+    if not item.get("owner_name"):
+        item["owner_name"] = ""
     return item
 
 
@@ -157,15 +161,19 @@ class RentalsRepository:
     def scan_rentals(
         self,
         renter_email: Optional[str] = None,
+        owner_id: Optional[str] = None,
         game_id: Optional[int] = None,
         status_filter: Optional[RentalStatus] = None,
     ) -> list[dict]:
-        """Varre as locações com filtros opcionais combináveis (renter_email, game_id, status)."""
+        """Varre as locações com filtros opcionais combináveis (renter_email, owner_id, game_id, status)."""
         from boto3.dynamodb.conditions import Attr
 
         filter_exp = None
         if renter_email:
             filter_exp = Attr("renter_email").eq(renter_email)
+        if owner_id:
+            cond = Attr("owner_id").eq(owner_id)
+            filter_exp = filter_exp & cond if filter_exp else cond
         if game_id is not None:
             cond = Attr("game_id").eq(game_id)
             filter_exp = filter_exp & cond if filter_exp else cond

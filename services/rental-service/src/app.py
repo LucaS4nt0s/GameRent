@@ -4,7 +4,7 @@ import socket
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -153,6 +153,7 @@ def _save_rental(record: dict) -> RentalResponse:
 
 def _find_rentals(
     renter_email: Optional[str] = None,
+    owner_id: Optional[str] = None,
     game_id: Optional[int] = None,
     status_filter: Optional[RentalStatus] = None
 ) -> List[dict]:
@@ -161,6 +162,7 @@ def _find_rentals(
         try:
             items = repository.scan_rentals(
                 renter_email=renter_email,
+                owner_id=owner_id,
                 game_id=game_id,
                 status_filter=status_filter,
             )
@@ -175,6 +177,7 @@ def _find_rentals(
     return [
         r for r in RENTALS_DB.values()
         if (not renter_email or r.get("renter_email") == renter_email)
+        and (not owner_id or r.get("owner_id") == owner_id)
         and (game_id is None or r.get("game_id") == game_id)
         and (not status_val or (r.get("status").value if isinstance(r.get("status"), RentalStatus) else r.get("status")) == status_val)
     ]
@@ -348,6 +351,8 @@ async def create_rental(
         "game_id": payload.game_id,
         "game_urn": canonical_game_urn,
         "game_title": game_data.get("title", ""),
+        "owner_id": game_data.get("owner_id") or "",
+        "owner_name": game_data.get("owner_name") or "",
         "renter_name": payload.renter_name,
         "renter_email": payload.renter_email,
         "rental_days": payload.rental_days,
@@ -386,32 +391,81 @@ async def create_rental(
 def list_rentals(
     response: Response,
     renter_email: Optional[SafeStr] = Query(None, max_length=254, description="FB-02: Filtra locações pelo e-mail do locatário (Painel 'Meus Aluguéis')"),
+    owner_id: Optional[SafeStr] = Query(None, min_length=1, max_length=128, description="FB-04: Filtra locações pelo ID do locador dono do jogo"),
+    role: Literal["renter", "owner"] = Query("renter", description="FB-04: Papel na consulta ('renter' = minhas locações; 'owner' = locações recebidas nos meus jogos)"),
     game_id: Optional[int] = Query(None, gt=0, description="FB-02: Filtra histórico de locações pelo ID do jogo (Visão do Locador)"),
     status: Optional[RentalStatus] = Query(None, description="Filtra por status da locação (CONFIRMED, COMPLETED, CANCELLED)"),
     x_lamport_clock: Optional[int] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
     user: Optional[auth.User] = Depends(auth.require_user),
 ):
     """
-    FB-02: Consulta reservas registradas com suporte a filtros combináveis por locatário, jogo e status.
-    Atende ao painel 'Meus Aluguéis' (Locatário) e ao histórico de locações (Locador).
+    FB-02 / FB-04: Consulta reservas com isolamento por papel (locatário vs locador).
     """
-    if user is not None and not user.is_admin:
-        renter_email = user.email  # cada locatário só vê as próprias locações
+    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
     clock = tick_lamport(x_lamport_clock)
     response.headers["X-Lamport-Clock"] = str(clock)
-    logger.info(f"[LAMPORT={clock}] Consulta de locações: renter_email={_log_safe(renter_email)}, game_id={game_id}, status={status}")
 
-    records = _find_rentals(renter_email=renter_email, game_id=game_id, status_filter=status)
+    if user is not None and not is_admin:
+        if role == "owner":
+            owner_id = user.sub
+            renter_email = None
+        else:
+            renter_email = user.email
+            owner_id = None
+    elif user is None and not is_admin and role == "owner":
+        renter_email = None
+        if not owner_id:
+            logger.info(f"[LAMPORT={clock}] Consulta role=owner sem owner_id em modo aberto -> []")
+            return []
+
+    logger.info(
+        f"[LAMPORT={clock}] Consulta de locações: role={role}, owner_id={_log_safe(owner_id)}, "
+        f"renter_email={_log_safe(renter_email)}, game_id={game_id}, status={status}"
+    )
+
+    records = _find_rentals(
+        renter_email=renter_email,
+        owner_id=owner_id,
+        game_id=game_id,
+        status_filter=status,
+    )
+    if role == "owner" and not is_admin:
+        return [RentalResponse(**{**r, "renter_email": ""}) for r in records]
     return [RentalResponse(**r) for r in records]
 
 
-def _ensure_owner(rental: dict, user: Optional[auth.User]) -> None:
-    """Com login ativo, só o locatário da reserva (ou um admin) pode vê-la ou devolvê-la."""
+def _ensure_rental_access(
+    rental: dict,
+    user: Optional[auth.User],
+    *,
+    for_return: bool = False,
+    clock: Optional[int] = None,
+) -> None:
+    """Valida acesso à locação:
+    - GET: locatário, locador dono do jogo ou admin (terceiros recebem 404).
+    - return: apenas locatário ou admin (locador recebe 403; terceiros recebem 404).
+    """
     if user is None or user.is_admin:
         return
-    if (rental.get("renter_email") or "").lower() != user.email:
-        # 404 em vez de 403: não revela que a locação existe
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Locação não encontrada.")
+    headers = {"X-Lamport-Clock": str(clock)} if clock is not None else None
+    is_renter = bool(user.email) and (rental.get("renter_email") or "").lower() == user.email
+    if is_renter:
+        return
+    is_game_owner = bool(user.sub) and (rental.get("owner_id") or "") == user.sub
+    if is_game_owner:
+        if not for_return:
+            return
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Apenas o locatário (ou um administrador) pode encerrar a locação.",
+            headers=headers,
+        )
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Locação não encontrada.",
+        headers=headers,
+    )
 
 
 @app.get("/rentals/{rental_id}", response_model=RentalResponse, tags=["Locações"])
@@ -434,8 +488,13 @@ def get_rental(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Locação com ID {rental_id} não encontrada."
         )
-    _ensure_owner(RENTALS_DB[rental_id], user)
-    return RentalResponse(**RENTALS_DB[rental_id])
+    rental = RENTALS_DB[rental_id]
+    _ensure_rental_access(rental, user, for_return=False)
+    if user is not None and not user.is_admin:
+        is_renter = bool(user.email) and (rental.get("renter_email") or "").lower() == user.email
+        if not is_renter:
+            return RentalResponse(**{**rental, "renter_email": ""})
+    return RentalResponse(**rental)
 
 
 @app.post("/rentals/{rental_id}/return", response_model=RentalResponse, tags=["Locações"])
@@ -465,7 +524,7 @@ async def return_rental(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Locação com ID {rental_id} não encontrada.")
 
     rental = RENTALS_DB[rental_id]
-    _ensure_owner(rental, user)
+    _ensure_rental_access(rental, user, for_return=True, clock=clock)
     current_status = rental.get("status")
     if current_status == RentalStatus.COMPLETED or current_status == "COMPLETED":
         response.headers["X-Lamport-Clock"] = str(clock)
