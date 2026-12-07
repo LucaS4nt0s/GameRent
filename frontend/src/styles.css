@@ -2910,3 +2910,89 @@ a.rent.manage,
     justify-content: flex-start;
   }
 }
+
+
+/* ---------- RF-13: login nativo com Amazon Cognito ---------- */
+
+.login-tabs {
+  margin-bottom: 18px;
+}
+
+.login-card h1 + .login-form {
+  margin-top: 18px;
+}
+
+.form-info {
+  margin: 8px 0 16px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(95, 127, 105, 0.12);
+  color: #3f5a47;
+  font-size: 14px;
+}
+
+.pass-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.pass-row input {
+  flex: 1;
+}
+
+.pass-rules {
+  list-style: none;
+  margin: -4px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 12px;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.pass-rules li::before {
+  content: '○';
+  margin-right: 6px;
+}
+
+.pass-rules li.ok {
+  color: var(--sage);
+  font-weight: 600;
+}
+
+.pass-rules li.ok::before {
+  content: '✓';
+}
+
+.code-input {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 22px !important;
+  letter-spacing: 0.4em;
+  text-align: center;
+}
+
+.login-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.link {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--brick-d);
+  font-weight: 600;
+  font-size: 14px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.link:disabled {
+  color: var(--ink-3);
+  text-decoration: none;
+}
