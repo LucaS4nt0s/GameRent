@@ -15,7 +15,7 @@ const ENDPOINT = `https://cognito-idp.${REGION}.amazonaws.com/`
 const MESSAGES = {
   NotAuthorizedException: 'E-mail ou senha incorretos.',
   UserNotFoundException: 'E-mail ou senha incorretos.',
-  UserNotConfirmedException: 'Confirme seu e-mail antes de entrar. Enviamos um código para você.',
+  UserNotConfirmedException: 'Confirme seu e-mail antes de entrar.',
   UsernameExistsException: 'Já existe uma conta com esse e-mail. Entre ou recupere a senha.',
   AliasExistsException: 'Já existe uma conta com esse e-mail. Entre ou recupere a senha.',
   CodeMismatchException: 'Código incorreto. Confira os 6 números do e-mail.',
@@ -68,7 +68,9 @@ export async function call(action, body) {
 }
 
 export function decodeJwt(token) {
-  const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+  // Base64URL sem "=": completa o padding, senão atob() falha em alguns navegadores/WebViews
+  const raw = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+  const payload = raw.padEnd(Math.ceil(raw.length / 4) * 4, '=')
   const json = decodeURIComponent(
     atob(payload)
       .split('')

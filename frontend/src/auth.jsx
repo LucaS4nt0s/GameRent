@@ -108,10 +108,17 @@ export function AuthProvider({ children }) {
     apply(null)
   }, [apply])
 
-  // api.js: em 401 tenta renovar uma vez; se não der, avisa que a sessão expirou
+  // api.js: em 401 tenta renovar uma vez; se o Cognito recusar, avisa que a sessão expirou
   useEffect(() => {
     setAuthHandlers({
-      refresh: async () => Boolean(await refreshSession().catch(() => null)),
+      // 'expired' só quando o Cognito recusa o refresh token; erro de rede vira 'unavailable'
+      refresh: async () => {
+        try {
+          return (await refreshSession()) ? 'renewed' : 'expired'
+        } catch (err) {
+          return err?.type === 'NotAuthorizedException' ? 'expired' : 'unavailable'
+        }
+      },
       expired: expire,
     })
     return () => setAuthHandlers(null)

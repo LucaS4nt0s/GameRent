@@ -14,16 +14,21 @@ export function setAuthHandlers(handlers) {
 }
 
 async function send(url, options = {}) {
-  const res = await fetch(url, withAuth(options))
-  if (res.status !== 401 || !authToken || !authHandlers) return res
+  // Token usado NESTA chamada (lido antes do fetch: outra chamada pode renovar enquanto esta está no ar)
   const sentToken = authToken
-  const renewed = await authHandlers.refresh()
-  if (renewed && authToken && authToken !== sentToken) {
+  const res = await fetch(url, withAuth(options))
+  if (res.status !== 401 || !sentToken || !authHandlers) return res
+  // Outra requisição já renovou a sessão: só repete com o token novo, sem outro REFRESH_TOKEN_AUTH
+  if (authToken && authToken !== sentToken) return fetch(url, withAuth(options))
+  const outcome = await authHandlers.refresh() // 'renewed' | 'expired' | 'unavailable'
+  if (outcome === 'renewed' && authToken && authToken !== sentToken) {
     const retry = await fetch(url, withAuth(options))
-    if (retry.status !== 401) return retry
+    if (retry.status === 401) authHandlers.expired()
+    return retry
   }
-  // Sessão vencida/revogada: limpa e manda para #/entrar?next=<rota atual>
-  authHandlers.expired()
+  // Refresh token vencido/revogado: limpa e manda para #/entrar?next=<rota atual>.
+  // Falha de rede no refresh ('unavailable') não derruba a sessão: a chamada só falha desta vez.
+  if (outcome === 'expired') authHandlers.expired()
   return res
 }
 

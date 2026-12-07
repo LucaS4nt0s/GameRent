@@ -116,9 +116,8 @@ function CognitoLogin({ auth, onDone }) {
     } catch (err) {
       setError(err.message)
       if (err.type === 'UserNotConfirmedException') {
-        await auth.resendCode(email).catch(() => {})
-        setCooldown(30)
-        go('confirm', `Sua conta ainda não foi confirmada. Enviamos um código novo para ${email.trim()}.`)
+        // Não reenvia sozinho: invalidaria o código que já chegou e gasta a cota de e-mails do Cognito
+        go('confirm', `Sua conta ainda não foi confirmada. Digite o código que enviamos para ${email.trim()} ou peça um novo.`)
       }
     } finally {
       setBusy(false)

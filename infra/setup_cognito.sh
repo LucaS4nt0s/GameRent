@@ -22,7 +22,8 @@ set -euo pipefail
 REGION="${AWS_REGION:-sa-east-1}"
 POOL_NAME="${POOL_NAME:-jogai-gamerent}"
 CLIENT_NAME="${CLIENT_NAME:-jogai-web}"
-ADMIN_EMAIL="${ADMIN_EMAIL:-}"
+# O Cognito guarda o e-mail em minúsculas (username case-insensitive): normaliza para o filtro do list-users
+ADMIN_EMAIL="$(printf '%s' "${ADMIN_EMAIL:-}" | tr '[:upper:]' '[:lower:]')"
 
 idp() {
   aws cognito-idp "$@" --region "$REGION"
@@ -31,9 +32,19 @@ idp() {
 echo "==> User Pool $POOL_NAME ($REGION)"
 POOL_ID=$(idp list-user-pools --max-results 60 --query "UserPools[?Name=='$POOL_NAME'].Id | [0]" --output text)
 if [[ -z "$POOL_ID" || "$POOL_ID" == "None" ]]; then
+  # --user-pool-tier só existe no AWS CLI v2 recente (>= 2.22, nov/2024). O CLI do apt costuma ser antigo.
+  TIER_ARGS=()
+  if aws cognito-idp create-user-pool help 2>/dev/null | grep -q -- '--user-pool-tier'; then
+    TIER_ARGS=(--user-pool-tier LITE)
+  else
+    echo "ERRO: este AWS CLI não conhece --user-pool-tier; o pool seria criado no plano padrão (Essentials)." >&2
+    echo "      Atualize para o AWS CLI v2: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html" >&2
+    echo "      ou rode com ALLOW_DEFAULT_TIER=1 para aceitar o plano padrão." >&2
+    [[ "${ALLOW_DEFAULT_TIER:-0}" == "1" ]] || exit 1
+  fi
   POOL_ID=$(idp create-user-pool \
     --pool-name "$POOL_NAME" \
-    --user-pool-tier LITE \
+    ${TIER_ARGS[@]+"${TIER_ARGS[@]}"} \
     --username-attributes email \
     --auto-verified-attributes email \
     --username-configuration CaseSensitive=false \
@@ -69,6 +80,14 @@ if [[ -z "$CLIENT_ID" || "$CLIENT_ID" == "None" ]]; then
     --no-generate-secret "${CLIENT_ARGS[@]}" --query UserPoolClient.ClientId --output text)
   echo "    criado: $CLIENT_ID"
 else
+  # O site é um cliente público (navegador): App client com secret não funciona no InitiateAuth sem SECRET_HASH
+  HAS_SECRET=$(idp describe-user-pool-client --user-pool-id "$POOL_ID" --client-id "$CLIENT_ID" \
+    --query 'UserPoolClient.ClientSecret != null' --output text)
+  if [[ "$HAS_SECRET" == "True" ]]; then
+    echo "ERRO: o App client $CLIENT_NAME ($CLIENT_ID) foi criado com client secret." >&2
+    echo "      Apague-o no console (ou rode com CLIENT_NAME=jogai-web-2) e rode de novo." >&2
+    exit 1
+  fi
   idp update-user-pool-client --user-pool-id "$POOL_ID" --client-id "$CLIENT_ID" --client-name "$CLIENT_NAME" \
     "${CLIENT_ARGS[@]}" >/dev/null
   echo "    já existe (fluxos atualizados): $CLIENT_ID"
