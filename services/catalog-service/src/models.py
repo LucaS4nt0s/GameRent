@@ -4,6 +4,7 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 import naming
+from security_validators import SafeEmail, SafeHttpsImageUrl, SafeStr, SafeText
 
 ConsistencyMode = Literal["strong", "eventual"]
 
@@ -15,31 +16,30 @@ class GameStatus(str, Enum):
 
 
 class GameCreateRequest(BaseModel):
-    title: str = Field(..., min_length=1)
-    description: str = Field(..., min_length=1)
-    category: str = Field(..., min_length=1)
-    price_per_day: float = Field(..., gt=0)
-    owner_id: str = Field(..., min_length=1)
-    owner_name: str = Field(..., min_length=1)
+    title: SafeStr = Field(..., min_length=1, max_length=120)
+    description: SafeText = Field(..., min_length=1, max_length=1000)
+    category: SafeStr = Field(..., min_length=1, max_length=50)
+    price_per_day: float = Field(..., gt=0, le=5000)
+    owner_id: SafeStr = Field(..., min_length=1, max_length=128)
+    owner_name: SafeStr = Field(..., min_length=1, max_length=100)
     latitude: float = Field(..., ge=-90.0, le=90.0)
     longitude: float = Field(..., ge=-180.0, le=180.0)
-    image_url: Optional[str] = Field(
+    image_url: Optional[SafeHttpsImageUrl] = Field(
         None,
-        max_length=1000,
-        pattern=r"^https?://",
-        description="Link público da foto da caixa do jogo (opcional)",
+        description="Link público HTTPS da foto da caixa do jogo (opcional)",
     )
 
 
 class GameReserveRequest(BaseModel):
-    rental_id: str = Field(..., min_length=1, description="UUID da locação gerado pelo rental-service")
-    renter_name: str = Field(..., min_length=1, description="Nome do locatário")
-    renter_email: Optional[str] = Field(None, description="E-mail do locatário (opcional)")
+    rental_id: SafeStr = Field(..., min_length=1, max_length=128, description="UUID da locação gerado pelo rental-service")
+    renter_name: SafeStr = Field(..., min_length=1, max_length=100, description="Nome do locatário")
+    renter_email: Optional[SafeEmail] = Field(None, description="E-mail do locatário (opcional)")
+    renter_id: Optional[SafeStr] = Field(None, min_length=1, max_length=128, description="Sub do locatário autenticado para bloqueio de auto-aluguel")
     lamport_clock: Optional[int] = Field(None, ge=0, description="Relógio de Lamport opcional enviado no payload")
 
 
 class GameReleaseRequest(BaseModel):
-    rental_id: Optional[str] = Field(None, description="UUID da locação que está sendo encerrada (opcional)")
+    rental_id: Optional[SafeStr] = Field(None, min_length=1, max_length=128, description="UUID da locação que está sendo encerrada (opcional)")
     force: bool = Field(False, description="Liberação administrativa forçada ignorando validação de rental_id")
     lamport_clock: Optional[int] = Field(None, ge=0, description="Relógio de Lamport opcional enviado no payload")
 
