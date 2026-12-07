@@ -231,7 +231,11 @@ function MetricsPanels({ metrics }) {
           ['rental-service', metrics.rental],
         ].map(([title, result]) => (
           <div key={title} className="sec-block">
-            <span className="mono muted">{title}</span>
+            <span className="mono muted">
+              {title}
+              {result?.ok && result.body.node_urn ? ` · nó ${shortNode(result.body.node_urn)}` : ''}
+              {title === 'catalog-service' && result?.ok ? ' (contadores desta réplica)' : ''}
+            </span>
             <MetricsGate result={result}>
               {(m) => {
                 const events = Object.entries(m.security?.events_by_type || {})
@@ -333,9 +337,9 @@ function QuickTests({ reloadMetrics, notify }) {
   async function runAudit() {
     setRunning('audit')
     try {
-      const before = (await reloadMetrics()).catalog
+      const before = (await reloadMetrics()).rental
       const result = await lab.forgedAdminCall()
-      const after = (await reloadMetrics()).catalog
+      const after = (await reloadMetrics()).rental
       const count = (r) => (r?.ok ? r.body.security?.security_blocked_total ?? 0 : null)
       setAudit({ ...result, before: count(before), after: count(after) })
       if (result.ok) notify('A rota aceitou a credencial forjada: este ambiente está sem autenticação (AUTH_PROVIDER=none).', 'error')
@@ -396,7 +400,7 @@ function QuickTests({ reloadMetrics, notify }) {
         <div className="panel-top">
           <div>
             <b>Teste de auditoria</b>
-            <p className="muted">Chama GET /metrics com um token forjado. O esperado é 401/403, um log [SECURITY_AUDIT] e o contador subir.</p>
+            <p className="muted">Chama GET /api/rental/metrics com um token forjado. O esperado é 401/403, um log [SECURITY_AUDIT] e o contador do rental-service subir.</p>
           </div>
           <button className="adm-btn" type="button" onClick={runAudit} disabled={!!running}>
             {running === 'audit' ? 'Testando…' : 'Tentar acesso forjado'}
@@ -410,13 +414,13 @@ function QuickTests({ reloadMetrics, notify }) {
             </dd>
             <dt>X-Request-ID</dt>
             <dd className="mono">{audit.requestId || '—'}</dd>
-            <dt>Bloqueados no catálogo</dt>
+            <dt>Bloqueados no rental-service</dt>
             <dd className="mono">{audit.before === null ? '— (entre como admin para ler /metrics)' : `${audit.before} → ${audit.after}`}</dd>
           </dl>
         )}
         {audit?.requestId && (
           <p className="mono muted">
-            Na EC2: {`for c in gamerent-catalog-1 gamerent-catalog-2; do docker logs $c 2>&1 | grep ${audit.requestId}; done`}
+            Na EC2: {`docker logs gamerent-rental 2>&1 | grep ${audit.requestId}`}
           </p>
         )}
       </div>

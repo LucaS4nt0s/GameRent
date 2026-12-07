@@ -64,7 +64,7 @@ A Entrega 4 cobre dois blocos do conteúdo da disciplina e adiciona monitorament
   │        │ consome          SQS: gamerent_catalog_requests ──(3 recebimentos)──► gamerent_catalog_dlq
   │        └───────────────── SQS: respostas  ◄── rental-service                                   │
   │                                                                                                │
-  │   Segredos: SSM Parameter Store /gamerent/prod (SecureString, KMS) → carregados no deploy      │
+  │   SSM Parameter Store /gamerent/prod (tokens em SecureString/KMS) → carregados no deploy        │
   └────────────────────────────┬───────────────────────────────────────────────────────────────────┘
                                ▼
                Amazon DynamoDB (Multi-AZ, criptografia em repouso padrão da AWS)
@@ -84,7 +84,7 @@ A Entrega 4 cobre dois blocos do conteúdo da disciplina e adiciona monitorament
 | rental-service      | Cliente resiliente do catálogo (Circuit Breaker, Retry, failover)                                    | `services/rental-service/src/resilience.py`, `catalog_client.py` |
 | SQS + DLQ           | Comunicação assíncrona; mensagens que falham 3 vezes vão para `gamerent_catalog_dlq`                 | `_ensure_sqs_queue_with_dlq` (catálogo)           |
 | Cognito             | Cadastro, confirmação por e-mail, login, renovação e logout global                                   | `frontend/src/cognito.js`, `infra/setup_cognito.sh` |
-| SSM + KMS           | Guarda `SERVICE_TOKEN`, `ADMIN_TOKEN` e IDs do Cognito como SecureString                             | `infra/setup_ssm_secrets.sh`, `infra/load_ssm_env.sh` |
+| SSM + KMS           | `SERVICE_TOKEN` e `ADMIN_TOKEN` como SecureString (KMS); IDs do Cognito como String (não são segredo) | `infra/setup_ssm_secrets.sh`, `infra/load_ssm_env.sh` |
 | CloudWatch + SNS    | Alarmes de CPU, status check, auto-recover e DLQ                                                     | `infra/setup_cloudwatch.sh`                       |
 | Painel `/admin`     | Laboratório ao vivo da Entrega 4 (seção 6)                                                           | `frontend/src/pages/AdminLab.jsx`                 |
 
@@ -128,6 +128,8 @@ location /api/catalog/ {
 ```
 
 - `proxy_next_upstream` faz o **failover transparente**: o usuário não vê `502`.
+- `proxy_read_timeout 25s`: acima dos ~18 s que o `rental-service` leva para esgotar o retry com o
+  catálogo fora (assim o Circuit Breaker chega a registrar a falha) e abaixo dos 30 s do CloudFront.
 - `max_fails=2 fail_timeout=10s` é a **detecção**: depois de 2 falhas a réplica sai do balanceamento por
   10 s e o Nginx volta a testá-la sozinho (**recuperação automática**).
 - `resolve` + DNS interno do Docker permite que o Nginx suba com uma réplica parada e reencontre o
@@ -254,7 +256,7 @@ Nginx), aplicação (JWT, validação de entrada, autorização) e infraestrutur
 |--------------------------|----------------------------------------------------------------------------------------------------------|
 | Navegador → borda        | HTTPS no CloudFront; `Strict-Transport-Security` enviado pelo Nginx                                      |
 | Navegador → Cognito      | HTTPS direto para `cognito-idp.sa-east-1.amazonaws.com`; a senha nunca passa pelos servidores do Jogaí    |
-| Segredos em repouso      | SSM Parameter Store `SecureString` em `/gamerent/prod/*`, cifrados com KMS                               |
+| Segredos em repouso      | `SERVICE_TOKEN` e `ADMIN_TOKEN` como `SecureString` em `/gamerent/prod/*`, cifrados com KMS; os IDs do Cognito ficam como `String` (são públicos) |
 | Dados em repouso         | DynamoDB e SQS com criptografia em repouso gerenciada pela AWS                                           |
 | Tokens                   | JWT do Cognito assinado com RS256; os serviços validam a assinatura com as chaves públicas (JWKS)        |
 
@@ -262,7 +264,7 @@ A política IAM da EC2 (`infra/iam/gamerent-ec2-policy.json`) só permite ler `/
 permite `kms:Decrypt` quando a chamada vem do SSM (`kms:ViaService`) para esse caminho
 (`kms:EncryptionContext:PARAMETER_ARN`).
 
-### 4.3. Autenticação com Amazon Cognito (issues #43 e #51, PR #59)
+### 4.3. Autenticação com Amazon Cognito (validação no backend já em `dev`; telas na issue #51, PR #59)
 
 O login é nativo nas telas do Jogaí usando a API pública do Cognito (sem Hosted UI): cadastro com
 confirmação por código no e-mail, login (`USER_PASSWORD_AUTH`), esqueci a senha, troca de senha
@@ -291,10 +293,12 @@ claims = jwt.decode(token, signing_key.key, algorithms=["RS256"], audience=COGNI
 
 | Ataque / risco                     | Defesa                                                                                         | Resposta |
 |------------------------------------|------------------------------------------------------------------------------------------------|----------|
-| Força bruta e DDoS leve            | `limit_req` por IP real (último valor do `X-Forwarded-For`): 10 r/s, escrita 2 r/s; `limit_conn` | `429`    |
+| Força bruta e DDoS leve            | `limit_req` por IP real (último valor do `X-Forwarded-For`): 10 r/s; escrita 2 r/s com rajada de 15; `limit_conn` | `429`    |
 | Acesso sem login / token forjado   | JWT RS256 + grupo admin; `X-Service-Token` nas rotas internas                                  | `401/403`|
 | Injeção NoSQL / tipos inesperados  | Modelos Pydantic com tipos e limites (`price_per_day > 0`, latitude/longitude em faixa)        | `422`    |
-| URL maliciosa de imagem            | `image_url` só `http(s)://`, até 1000 caracteres                                               | `422`    |
+| XSS e injeção em campos de texto   | `SafeStr`/`SafeText` (PR #62): recusam marcação HTML, `javascript:`, operadores NoSQL (`$ne`, `$gt`...) e caracteres de controle | `422`    |
+| URL maliciosa de imagem            | `SafeHttpsImageUrl` (PR #62): só `https://`, sem usuário/senha na URL, sem `localhost`, IP privado, loopback ou de metadados; até 1000 caracteres. O servidor nunca baixa a imagem | `422`    |
+| Auto-aluguel                       | O catálogo recusa reserva do próprio anúncio, por HTTP e por SQS (PR #62)                      | `403`    |
 | XSS / clickjacking                 | CSP restritiva, `X-Frame-Options`, `X-Content-Type-Options`, React escapa o conteúdo           | —        |
 | Abuso de CORS                      | `CORS_ORIGINS` obrigatório em produção; o deploy recusa `*`                                    | —        |
 | Exposição direta dos serviços      | Portas 8001/8002/8003 publicadas só em `127.0.0.1`; só o Nginx é acessível                     | —        |
@@ -303,8 +307,10 @@ claims = jwt.decode(token, signing_key.key, algorithms=["RS256"], audience=COGNI
 
 ### 4.6. Auditoria de segurança (issue #48, PR #56)
 
-Toda resposta `401`, `403` ou `429` gera um log padronizado e incrementa os contadores de `/metrics`,
-sem registrar tokens ou senhas:
+Toda resposta `401`, `403` ou `429` **dada pelos serviços** gera um log padronizado e incrementa os
+contadores de `/metrics` da instância que respondeu, sem registrar tokens ou senhas. O `429` do rate limit
+acontece antes, no Nginx: ele fica no log de acesso do Nginx (com o `rid=` do `X-Request-ID`) e não
+aparece nos contadores do Python. Cada réplica do catálogo tem seus próprios contadores em memória.
 
 ```
 [SECURITY_AUDIT] [REQ_ID=6fa2b572-...] event=auth_unauthorized status=401 detail="GET /metrics"
@@ -356,8 +362,9 @@ Nova aba **"Entrega 4: falhas & segurança"** em `/admin`, visível só para o g
    - *Testar resiliência:* 5 chamadas do `rental-service` ao catálogo com um jogo inexistente (nada é
      criado), para ver o disjuntor abrir e fechar;
    - *Rajada de 30 leituras:* divisão entre réplicas e `429` do rate limit;
-   - *Tentar acesso forjado:* `GET /metrics` com token falso; mostra o status, o `X-Request-ID` e o
-     contador antes/depois.
+   - *Tentar acesso forjado:* `GET /api/rental/metrics` com token falso; mostra o status, o `X-Request-ID`
+     e o contador antes/depois. Usa o `rental-service` (instância única) para o antes/depois ler o mesmo
+     processo; no catálogo o Nginx alterna as réplicas.
 
 O painel lê `/metrics` com o token do admin logado; sem permissão, mostra o aviso em vez de quebrar.
 
@@ -401,9 +408,12 @@ sudo bash infra/deploy.sh                      # carrega o SSM, valida CORS e so
 
 ## 9. Limitações e pendências conhecidas
 
-- A sonda `ssrf_and_xss_payload_probe` da bateria `test_entrega4.py` ainda aceita o payload (`201`,
-  marcada `pending_upstream_sanitization_pr`). A CSP e o escape do React impedem a execução no navegador,
-  mas a sanitização no backend ainda precisa de um PR próprio.
+- A sonda `ssrf_and_xss_payload_probe` da bateria `test_entrega4.py` passa a ser barrada (`422`) com o
+  PR #62 (`SafeStr`, `SafeText`, `SafeHttpsImageUrl`). Até esse merge, só a CSP e o escape do React
+  protegem o navegador.
+- A checagem anti-SSRF da `image_url` é sintática: formas não canônicas de IP (`https://127.1/`) e DNS que
+  aponta para IP privado passam. O impacto é baixo porque o servidor nunca busca a URL (ela só vira
+  `<img>` no navegador).
 - O teste de derrubada de réplica com Nginx não foi executado em ambiente local (Docker Desktop
   indisponível); a validação ao vivo fica para a EC2 (item 2 da seção 8).
 - A bateria `scripts/test_issue_46.py` estoura o tempo no passo 4 quando roda no Windows (conexões

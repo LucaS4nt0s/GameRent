@@ -218,7 +218,9 @@ export const lab = {
       method: 'POST',
       json: { game_id: 999999999, renter_name: 'Teste de resiliência', renter_email: 'resiliencia@gamerent.test', rental_days: 1 },
     }),
-  // Teste de auditoria: credencial propositalmente inválida, deve gerar 401/403 e [SECURITY_AUDIT]
+  // Teste de auditoria: credencial propositalmente inválida, deve gerar 401/403 e [SECURITY_AUDIT].
+  // Vai no rental-service (instância única): no catálogo o Nginx alterna as réplicas e cada uma tem
+  // seus contadores em memória, então antes/depois poderiam ler réplicas diferentes.
   forgedAdminCall: () =>
-    probe(`${CATALOG}/metrics`, { auth: false, headers: { Authorization: 'Bearer token-forjado-para-teste', 'X-Admin-Token': 'token-errado' } }),
+    probe(`${RENTAL}/metrics`, { auth: false, headers: { Authorization: 'Bearer token-forjado-para-teste', 'X-Admin-Token': 'token-errado' } }),
 }
