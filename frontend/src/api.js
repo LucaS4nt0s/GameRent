@@ -58,9 +58,35 @@ async function parseBody(res) {
   }
 }
 
+// Nome amigável dos campos nas mensagens de validação (422) do FastAPI/Pydantic
+const FIELD_LABEL = {
+  title: 'Nome do jogo',
+  description: 'Descrição',
+  category: 'Categoria',
+  price_per_day: 'Preço por dia',
+  image_url: 'Foto (link)',
+  owner_name: 'Seu nome',
+  renter_name: 'Nome',
+  renter_email: 'E-mail',
+  max_radius_km: 'Raio de entrega',
+  city: 'Cidade',
+  uf: 'UF',
+  rental_days: 'Dias de aluguel',
+}
+
+function validationMessage(item) {
+  const field = Array.isArray(item?.loc) ? item.loc[item.loc.length - 1] : ''
+  // "Value error, Entrada rejeitada..." -> "Entrada rejeitada..."
+  const msg = String(item?.msg || 'valor inválido').replace(/^Value error,\s*/i, '')
+  const label = FIELD_LABEL[field]
+  return label ? `${label}: ${msg}` : msg
+}
+
 function errorMessage(body, status) {
   if (body && body.detail) {
-    return typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
+    if (typeof body.detail === 'string') return body.detail
+    if (Array.isArray(body.detail)) return body.detail.map(validationMessage).join(' · ')
+    return JSON.stringify(body.detail)
   }
   return `Erro HTTP ${status}`
 }
@@ -119,7 +145,7 @@ export const api = {
         },
       }
     },
-    getGame: (id) => requestData(`${CATALOG}/games/${id}`),
+    getGame: (id) => requestData(`${CATALOG}/games/${encodeURIComponent(id)}`),
     nearby: async ({ lat, lon, maxKm = 10, consistency = 'strong' } = {}) => {
       const response = await request(
         `${CATALOG}/games/nearby${query({
@@ -149,21 +175,35 @@ export const api = {
         body: JSON.stringify(payload),
       }),
     updateStatus: (id, status) =>
-      requestData(`${CATALOG}/games/${id}/status`, {
+      requestData(`${CATALOG}/games/${encodeURIComponent(id)}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
       }),
+    updateGame: (id, payload) =>
+      requestData(`${CATALOG}/games/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    deleteGame: (id) => requestData(`${CATALOG}/games/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
+  locations: {
+    // Todos os municípios do IBGE (com coordenadas) e consulta de CEP, servidos pelo catalog-service
+    cities: () => requestData(`${CATALOG}/locations/cities`),
+    cep: (cep) => requestData(`${CATALOG}/locations/cep/${cep}`),
   },
   rental: {
     health: () => requestData(`${RENTAL}/health`),
     discovery: () => requestData(`${RENTAL}/discovery`),
-    listRentals: async ({ renterEmail, gameId, status } = {}) => {
+    listRentals: async ({ renterEmail, gameId, status, role, ownerId } = {}) => {
       const response = await request(
         `${RENTAL}/rentals${query({
           renter_email: renterEmail,
           game_id: gameId,
           status,
+          role,
+          owner_id: ownerId,
         })}`
       )
       return {
