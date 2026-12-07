@@ -7,9 +7,9 @@
 # Para rodar contra o DynamoDB real da AWS (EC2 com IAM Role), use o override:
 #   docker compose -f docker-compose.yml -f docker-compose.aws.yml up -d --build
 #
-# Portas dos backends (8001, 8002, 8003): abertas em todas as interfaces só no ambiente local.
-# Na AWS o infra/deploy.sh exporta BACKEND_BIND_IP=127.0.0.1, então elas só respondem dentro da
-# própria EC2 e todo acesso externo passa por CloudFront (HTTPS) -> Nginx (porta 80).
+# Portas dos backends (8001, 8002, 8003): por padrão só em 127.0.0.1, inclusive na AWS e em
+# qualquer "docker compose up" manual. Todo acesso externo passa por CloudFront (HTTPS) -> Nginx
+# (porta 80). Para expor na rede local (ex.: testar de outro computador): BACKEND_BIND_IP=0.0.0.0.
 
 x-aws-env: &aws-env
   AWS_REGION: ${AWS_REGION:-sa-east-1}
@@ -68,7 +68,7 @@ services:
     image: gamerent/catalog-service:local
     container_name: gamerent-catalog-1
     ports:
-      - "${BACKEND_BIND_IP:-0.0.0.0}:8001:8001"
+      - "${BACKEND_BIND_IP:-127.0.0.1}:8001:8001"
     environment:
       <<: *aws-env
       INSTANCE_ID: catalog-1
@@ -89,7 +89,7 @@ services:
     image: gamerent/catalog-service:local
     container_name: gamerent-catalog-2
     ports:
-      - "${BACKEND_BIND_IP:-0.0.0.0}:8003:8001"
+      - "${BACKEND_BIND_IP:-127.0.0.1}:8003:8001"
     environment:
       <<: *aws-env
       INSTANCE_ID: catalog-2
@@ -110,7 +110,7 @@ services:
       dockerfile: Dockerfile
     container_name: gamerent-rental
     ports:
-      - "${BACKEND_BIND_IP:-0.0.0.0}:8002:8002"
+      - "${BACKEND_BIND_IP:-127.0.0.1}:8002:8002"
     environment:
       <<: *aws-env
       INSTANCE_ID: rental-1

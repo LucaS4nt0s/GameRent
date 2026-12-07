@@ -245,11 +245,11 @@ for i in $(seq 1 60); do curl -s -o /dev/null -w '%{http_code}
 
 ### 8.3 Portas dos backends fechadas na EC2
 
-O [`deploy.sh`](deploy.sh) exporta `BACKEND_BIND_IP=127.0.0.1`, usado nos `ports` do
-[`docker-compose.yml`](../docker-compose.yml): na EC2 as portas `8001`, `8002` e `8003` só escutam no
-localhost e o único caminho de fora é CloudFront (HTTPS) → Nginx (porta 80). No fim do deploy o script
-confere com `ss` e falha se alguma delas estiver aberta em outra interface. No ambiente local nada muda
-(as portas continuam abertas para os testes).
+Os `ports` do [`docker-compose.yml`](../docker-compose.yml) usam `${BACKEND_BIND_IP:-127.0.0.1}`: as
+portas `8001`, `8002` e `8003` só escutam no localhost, mesmo num `docker compose up` manual, e o único
+caminho de fora é CloudFront (HTTPS) → Nginx (porta 80). O [`deploy.sh`](deploy.sh) ainda força
+`BACKEND_BIND_IP=127.0.0.1` e, no fim, confere com `ss` e falha se alguma delas estiver aberta em outra
+interface. Os testes locais continuam funcionando por `localhost`; para expor na rede, `BACKEND_BIND_IP=0.0.0.0`.
 
 O `docker-compose.aws.yml` também exige `CORS_ORIGINS` explícito, e o deploy recusa `CORS_ORIGINS=*`.
 

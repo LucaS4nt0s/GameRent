@@ -65,7 +65,7 @@ cw put-metric-alarm \
   --dimensions "Name=InstanceId,Value=$INSTANCE_ID" \
   --statistic Maximum --period 300 --evaluation-periods 1 \
   --threshold 1 --comparison-operator GreaterThanOrEqualToThreshold \
-  --treat-missing-data breaching \
+  --treat-missing-data missing \
   ${ACTIONS[@]+"${ACTIONS[@]}"}
 
 echo "==> Recuperação automática da EC2 (falha de hardware da AWS)"
