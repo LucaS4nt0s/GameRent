@@ -18,10 +18,8 @@ python scripts/test_issue_3.py
 Variáveis de ambiente injetadas nos serviços: `AWS_REGION=sa-east-1`, `DYNAMODB_ENDPOINT_URL`,
 `INSTANCE_ID`, `GAMES_TABLE_NAME`, `RENTALS_TABLE_NAME`.
 
-O `rental-service` fala só com a réplica 1 (`catalog-service`). A réplica 2 lê a mesma tabela, mas
-ainda não entra no balanceamento: `PATCH /status` e a geração de IDs usam o estado em memória de cada
-réplica até a exclusão mútua no DynamoDB (#4/#7). Depois disso, basta dar à réplica 2 o alias
-`catalog-service` para o Docker DNS distribuir as chamadas entre as duas.
+O Nginx do `frontend` balanceia `/api/catalog/` entre as duas réplicas (`upstream catalog_backend` em
+[`frontend/nginx.conf`](../frontend/nginx.conf)) e faz failover automático se uma delas cair (seção 8).
 
 Na AWS, o nome simbólico `catalog.gamerent.internal` vem do Route 53 (issue #5), não do Docker.
 
@@ -190,3 +188,118 @@ cd /opt/gamerent && sudo bash infra/deploy.sh
 O script baixa a `main`, reconstrói as imagens, sobe a stack e espera os healthchecks de todos os serviços
 (catálogo, locações e front-end). Se algo não ficar saudável em 3 minutos, ele mostra os últimos logs e sai
 com erro. Os logs dos containers têm rotação (10 MB × 3 arquivos por serviço).
+
+## 8. Entrega 4 — Failover, Rate Limiting, segredos e monitoramento (RF-12)
+
+Tudo nesta seção cabe no **Free Tier** da AWS: SSM Parameter Store *Standard*, chave gerenciada
+`aws/ssm` do KMS, métricas básicas da EC2 e até 10 alarmes do CloudWatch, 1.000 e-mails/mês no SNS.
+
+### 8.1 Failover entre réplicas no Nginx
+
+[`frontend/nginx.conf`](../frontend/nginx.conf) define:
+
+```nginx
+upstream catalog_backend {
+    server catalog-service:8001   resolve max_fails=2 fail_timeout=10s;
+    server catalog-service-2:8001 resolve max_fails=2 fail_timeout=10s;
+}
+proxy_next_upstream error timeout http_502 http_503 http_504;
+```
+
+- Uma réplica que falha 2 vezes sai do balanceamento por 10 s e volta sozinha quando responde de novo.
+- Erro de conexão, timeout (`proxy_connect_timeout 2s`) ou 502/503/504 fazem o Nginx repetir a mesma
+  requisição na outra réplica: o usuário não vê `502`.
+- `resolve` + `resolver 127.0.0.11` (DNS do Docker): o Nginx sobe mesmo com uma réplica parada e
+  reencontra o container quando ele volta com outro IP.
+- Escritas (`POST`, `PATCH`) que já chegaram a uma réplica nunca são repetidas na outra (comportamento
+  padrão do Nginx para métodos não idempotentes), para não duplicar anúncios.
+
+Teste ao vivo (local ou na EC2):
+
+```bash
+for i in $(seq 1 40); do curl -s -o /dev/null -w '%{http_code} ' http://localhost:8080/api/catalog/games; sleep 0.25; done &
+docker stop gamerent-catalog-1      # todas as respostas continuam 200
+docker start gamerent-catalog-1     # depois de ~10 s ela volta ao balanceamento
+curl -sI http://localhost:8080/api/catalog/health | grep -i x-served-by-node
+```
+
+### 8.2 Rate limiting e cabeçalhos de segurança
+
+- `limit_req` por IP em `/api/`: 10 req/s com rajada de 20; escrita (`POST/PUT/PATCH/DELETE`) 2 req/s
+  com rajada de 5; no máximo 20 conexões simultâneas por IP. Excesso recebe **`429 Too Many Requests`**.
+- Atrás do CloudFront o IP do visitante é o **último** valor do `X-Forwarded-For` (o CloudFront o acrescenta
+  no fim); os valores do começo podem ser forjados e são ignorados.
+- `server_tokens off`, `client_max_body_size 64k` e timeouts curtos de leitura do corpo.
+- [`frontend/nginx/security-headers.conf`](../frontend/nginx/security-headers.conf): `Content-Security-Policy`,
+  `Strict-Transport-Security`, `Permissions-Policy`, `X-Frame-Options`, `X-Content-Type-Options`,
+  `Referrer-Policy` e `X-Request-ID` em todas as respostas.
+- `X-Request-ID`: o Nginx repassa o ID recebido (ou gera um) para os serviços, que o usam como
+  Correlation ID nos logs (#48), e o devolve ao navegador.
+
+```bash
+for i in $(seq 1 60); do curl -s -o /dev/null -w '%{http_code}
+' http://localhost:8080/api/catalog/games; done | sort | uniq -c
+#  ~30 200
+#  ~30 429
+```
+
+### 8.3 Portas dos backends fechadas na EC2
+
+Os `ports` do [`docker-compose.yml`](../docker-compose.yml) usam `${BACKEND_BIND_IP:-127.0.0.1}`: as
+portas `8001`, `8002` e `8003` só escutam no localhost, mesmo num `docker compose up` manual, e o único
+caminho de fora é CloudFront (HTTPS) → Nginx (porta 80). O [`deploy.sh`](deploy.sh) ainda força
+`BACKEND_BIND_IP=127.0.0.1` e, no fim, confere com `ss` e falha se alguma delas estiver aberta em outra
+interface. Os testes locais continuam funcionando por `localhost`; para expor na rede, `BACKEND_BIND_IP=0.0.0.0`.
+
+O `docker-compose.aws.yml` também exige `CORS_ORIGINS` explícito, e o deploy recusa `CORS_ORIGINS=*`.
+
+Teste de fora da AWS: `curl -m 5 http://<ip-publico>:8001/health` deve dar timeout/recusado.
+
+### 8.4 Segredos no SSM Parameter Store (SecureString / KMS)
+
+Da sua máquina (AWS CLI de administrador):
+
+```bash
+./infra/setup_ssm_secrets.sh                                  # gera SERVICE_TOKEN e ADMIN_TOKEN
+COGNITO_USER_POOL_ID=sa-east-1_xxx COGNITO_CLIENT_ID=yyy ./infra/setup_ssm_secrets.sh
+ROTATE=1 ./infra/setup_ssm_secrets.sh                         # troca os tokens
+./infra/setup_iam.sh <EC2_INSTANCE_ID>                         # reaplica a política com SSM + KMS
+```
+
+- `SERVICE_TOKEN` e `ADMIN_TOKEN` ficam como **SecureString** em `/gamerent/prod/` (criptografados pela
+  chave `aws/ssm` do KMS); IDs do Cognito ficam como `String`.
+- A IAM Role da EC2 ganhou só `ssm:GetParameter(s)/GetParametersByPath` em `/gamerent/prod/*` e
+  `kms:Decrypt` condicionado a `kms:ViaService = ssm.sa-east-1.amazonaws.com` e ao ARN desses parâmetros.
+- O deploy carrega os valores com [`load_ssm_env.sh`](load_ssm_env.sh) direto na memória do processo,
+  sem gravar em arquivo, e eles têm prioridade sobre o `.env`. Apague `SERVICE_TOKEN`/`ADMIN_TOKEN` do
+  `/opt/gamerent/.env` depois da migração.
+
+### 8.5 IMDSv2 obrigatório (mitigação de SSRF)
+
+```bash
+./infra/harden_ec2.sh <EC2_INSTANCE_ID>
+```
+
+Aplica `HttpTokens=required` (o serviço de metadados só responde com token obtido por `PUT`, então um SSRF
+com `GET` não rouba as credenciais da IAM Role) e `HttpPutResponseHopLimit=2` (necessário para os
+containers continuarem recebendo as credenciais). Conferência na EC2:
+`curl -s -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/` → `401`.
+
+### 8.6 Alarmes do CloudWatch
+
+```bash
+./infra/setup_cloudwatch.sh <EC2_INSTANCE_ID> voce@exemplo.com   # e-mail é opcional
+```
+
+| Alarme | Métrica | Condição | Ação |
+|---|---|---|---|
+| `gamerent-ec2-cpu-alta` | `AWS/EC2 CPUUtilization` | média > 80% por 2 × 5 min | e-mail (SNS) |
+| `gamerent-ec2-status-check` | `AWS/EC2 StatusCheckFailed` | ≥ 1 | e-mail (SNS) |
+| `gamerent-ec2-auto-recover` | `AWS/EC2 StatusCheckFailed_System` | ≥ 1 por 2 min | **recupera a EC2** em outro hardware + e-mail |
+| `gamerent-sqs-dlq-mensagens` | `AWS/SQS ApproximateNumberOfMessagesVisible` (`gamerent_catalog_dlq`) | ≥ 1 | e-mail (SNS) |
+
+Para mostrar um alarme disparando na apresentação sem estressar a máquina:
+
+```bash
+aws cloudwatch set-alarm-state --region sa-east-1 --alarm-name gamerent-ec2-cpu-alta   --state-value ALARM --state-reason "Teste da apresentação"
+```

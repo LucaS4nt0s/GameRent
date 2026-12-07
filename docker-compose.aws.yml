@@ -5,6 +5,12 @@
 #
 # CATALOG_SERVICE_URL usa o nome simbólico do Route 53 (issue #5). Provisione a zona privada
 # com infra/setup_route53.sh antes de subir a stack na EC2.
+#
+# Segurança (RF-12):
+#   - Portas 8001/8002/8003 só em 127.0.0.1 (padrão do docker-compose.yml; o deploy.sh ainda força)
+#     (variável usada nos "ports" do docker-compose.yml). Acesso externo só por CloudFront -> Nginx.
+#   - Segredos (SERVICE_TOKEN, ADMIN_TOKEN, Cognito) vêm do SSM Parameter Store (SecureString/KMS),
+#     carregados pelo deploy.sh com infra/load_ssm_env.sh. O .env fica só com o que não é segredo.
 
 x-aws-managed: &aws-managed
   USE_DYNAMODB: "true"
@@ -22,8 +28,9 @@ x-aws-managed: &aws-managed
   COGNITO_CLIENT_ID: ${COGNITO_CLIENT_ID:?defina COGNITO_CLIENT_ID}
   # Segredo das rotas internas rental -> catalog (/reserve, /release)
   SERVICE_TOKEN: ${SERVICE_TOKEN:?defina SERVICE_TOKEN}
-  # Origens que podem chamar a API pelo navegador (ex.: http://<ip-publico>:8080)
-  CORS_ORIGINS: ${CORS_ORIGINS:-*}
+  # Origens que podem chamar a API pelo navegador: o endereço público do site (CloudFront).
+  # Obrigatório e sem curinga em produção (o deploy recusa CORS_ORIGINS=*).
+  CORS_ORIGINS: ${CORS_ORIGINS:?defina CORS_ORIGINS com o endereço do site, ex. https://dxxxx.cloudfront.net}
 
 services:
   frontend:

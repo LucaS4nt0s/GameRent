@@ -17,9 +17,11 @@ ENV VITE_AUTH_PROVIDER=$VITE_AUTH_PROVIDER     VITE_ADMIN_EMAILS=$VITE_ADMIN_EMA
 
 RUN npm run build
 
-FROM nginx:alpine
+# 1.28+: a diretiva "resolve" no upstream só existe no Nginx OSS >= 1.27.3
+FROM nginx:1.28-alpine
 
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY nginx/security-headers.conf nginx/proxy-common.conf /etc/nginx/snippets/
 COPY --from=build /app/dist /usr/share/nginx/html
 
 EXPOSE 80
