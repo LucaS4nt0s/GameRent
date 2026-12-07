@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, List, Literal, Optional
-from pydantic import AfterValidator, BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 import naming
 from geo_utils import VALID_UFS, nearest_ibge_city
@@ -42,6 +42,35 @@ class GameCreateRequest(BaseModel):
         None,
         description="Link público HTTPS da foto da caixa do jogo (opcional)",
     )
+
+
+class GameUpdateRequest(BaseModel):
+    title: Optional[SafeStr] = Field(None, min_length=1, max_length=120)
+    description: Optional[SafeText] = Field(None, min_length=1, max_length=1000)
+    category: Optional[SafeStr] = Field(None, min_length=1, max_length=50)
+    price_per_day: Optional[float] = Field(None, gt=0, le=5000)
+    latitude: Optional[float] = Field(None, ge=-90.0, le=90.0)
+    longitude: Optional[float] = Field(None, ge=-180.0, le=180.0)
+    city: Optional[SafeStr] = Field(None, min_length=1, max_length=100, description="Município onde o jogo se encontra")
+    uf: Optional[SafeUF] = Field(None, description="Sigla da UF (2 letras)")
+    max_radius_km: Optional[float] = Field(None, gt=0, le=200.0, description="Raio máximo de atendimento do locador em km")
+    image_url: Optional[SafeHttpsImageUrl] = Field(
+        None,
+        description="Link público HTTPS da foto da caixa do jogo (opcional; null remove a imagem)",
+    )
+    version: Optional[int] = Field(None, ge=1, description="Versão esperada para controle otimista")
+
+    @model_validator(mode="after")
+    def _validate_partial_update(self):
+        fields = self.model_fields_set - {"version"}
+        if not fields:
+            raise ValueError("Informe ao menos um campo para atualizar.")
+        for required_field in ("title", "description", "category", "price_per_day", "latitude", "longitude", "max_radius_km"):
+            if required_field in fields and getattr(self, required_field) is None:
+                raise ValueError(f"O campo '{required_field}' não pode ser nulo.")
+        if ("latitude" in fields) != ("longitude" in fields):
+            raise ValueError("Informe latitude e longitude juntas.")
+        return self
 
 
 class GameReserveRequest(BaseModel):
