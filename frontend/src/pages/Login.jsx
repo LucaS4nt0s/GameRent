@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { DEMO_USERS, EXPIRED_KEY, useAuth } from '../auth.jsx'
 import { PASSWORD_RULES, passwordOk } from '../cognito.js'
 import { navigate } from '../router.js'
+import { displayTitle } from '../utils/format.js'
 
 export default function Login({ next = '/' }) {
   const auth = useAuth()
@@ -17,12 +18,29 @@ export default function Login({ next = '/' }) {
   )
 }
 
+// Quem clicou em "Entrar para alugar" vê qual jogo está esperando por ele
+function PendingRentNote({ signup = false }) {
+  let game = null
+  try {
+    game = JSON.parse(sessionStorage.getItem('jogai.pendingRent') || 'null')?.game
+  } catch {
+    // ignora
+  }
+  if (!game) return null
+  return (
+    <p className="form-info">
+      Para alugar <b>{displayTitle(game.title)}</b>, {signup ? <>entre na sua conta ou crie uma em <b>Criar conta</b></> : 'entre com seu nome e e-mail'}. Depois disso o aluguel continua de onde parou.
+    </p>
+  )
+}
+
 function LocalLogin({ auth, onDone }) {
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   return (
     <>
       <h1>Entrar no Jogaí</h1>
+      <PendingRentNote />
       <p className="lead">Use seu nome e e-mail para alugar e anunciar jogos.</p>
       <form
         className="login-form"
@@ -199,6 +217,7 @@ function CognitoLogin({ auth, onDone }) {
         </div>
       )}
       <h1>{TITLES[mode]}</h1>
+      {(mode === 'signin' || mode === 'signup') && <PendingRentNote signup />}
       {info && <p className="form-info">{info}</p>}
 
       <form

@@ -39,7 +39,7 @@ export default function GameCard({ game, user, featured = false, delay = 0, onRe
           <span className="price">
             {brl(game.price_per_day)} <small>/dia</small>
           </span>
-          <RentAction game={game} mine={mine} myRental={myRental} onRent={onRent} onReturn={onReturn} returning={returning} />
+          <RentAction game={game} user={user} mine={mine} myRental={myRental} onRent={onRent} onReturn={onReturn} returning={returning} />
         </div>
       </div>
     </Reveal>
@@ -48,7 +48,7 @@ export default function GameCard({ game, user, featured = false, delay = 0, onRe
 
 // Botão principal do jogo, igual no card e na página de detalhes
 // blocked: motivo para não deixar alugar ainda (ex.: fora do raio de atendimento); vira o texto do botão
-export function RentAction({ game, mine, myRental, onRent, onReturn, returning = '', big = false, blocked = '' }) {
+export function RentAction({ game, user, mine, myRental, onRent, onReturn, returning = '', big = false, blocked = '' }) {
   const available = game.status === 'AVAILABLE'
   const cls = big ? 'btn btn-brick' : 'rent'
   if (mine) {
@@ -67,7 +67,7 @@ export function RentAction({ game, mine, myRental, onRent, onReturn, returning =
   }
   return (
     <button className={cls} type="button" disabled={!available || Boolean(blocked)} onClick={() => onRent(game)}>
-      {!available ? 'Indisponível' : blocked || 'Alugar'}
+      {!available ? 'Indisponível' : blocked || (user ? 'Alugar' : 'Entrar para alugar')}
     </button>
   )
 }
