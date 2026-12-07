@@ -18,10 +18,8 @@ python scripts/test_issue_3.py
 Variáveis de ambiente injetadas nos serviços: `AWS_REGION=sa-east-1`, `DYNAMODB_ENDPOINT_URL`,
 `INSTANCE_ID`, `GAMES_TABLE_NAME`, `RENTALS_TABLE_NAME`.
 
-O `rental-service` fala só com a réplica 1 (`catalog-service`). A réplica 2 lê a mesma tabela, mas
-ainda não entra no balanceamento: `PATCH /status` e a geração de IDs usam o estado em memória de cada
-réplica até a exclusão mútua no DynamoDB (#4/#7). Depois disso, basta dar à réplica 2 o alias
-`catalog-service` para o Docker DNS distribuir as chamadas entre as duas.
+O Nginx do `frontend` balanceia `/api/catalog/` entre as duas réplicas (`upstream catalog_backend` em
+[`frontend/nginx.conf`](../frontend/nginx.conf)) e faz failover automático se uma delas cair (seção 8).
 
 Na AWS, o nome simbólico `catalog.gamerent.internal` vem do Route 53 (issue #5), não do Docker.
 
@@ -98,31 +96,47 @@ audiência = App client, `token_use = id` e expiração), e as regras ficam assi
 | `POST /games/{id}/release?force=true` | admin (grupo `admin` ou `X-Admin-Token`) |
 
 Admin = usuário no grupo `admin` do User Pool. O `docker-compose.aws.yml` liga `AUTH_PROVIDER=cognito` e
-**se recusa a subir** sem `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID`, `SERVICE_TOKEN`, `VITE_COGNITO_DOMAIN` e
-`VITE_COGNITO_REDIRECT_URI`.
+**se recusa a subir** sem `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID` e `SERVICE_TOKEN`.
 
-**Criando o User Pool (uma vez, no console da AWS, região sa-east-1):**
+**Login nativo no Jogaí (RF-13).** O site não redireciona para a Hosted UI da AWS: as telas de entrar, criar
+conta, confirmar e-mail (código de 6 números), esqueci minha senha e troca de senha temporária chamam direto a
+API pública do Cognito (`https://cognito-idp.sa-east-1.amazonaws.com/`, `Content-Type: application/x-amz-json-1.1`)
+com o App client público. Por isso não há domínio do Cognito nem URLs de callback para configurar.
 
-1. **Cognito → User pools → Create user pool.** Tipo *Traditional web application*, login por **e-mail**.
-   Atributos obrigatórios: `email` e `name`.
-2. **App client:** público, **sem client secret**, fluxo *Authorization code grant* com PKCE, escopos
-   `openid email profile`.
-   - *Allowed callback URLs* e *Allowed sign-out URLs*: o endereço do site, com a barra no final
-     (ex.: `http://<ip-publico>:8080/`). Fora de `localhost`, o Cognito só aceita `https`, então na EC2
-     use um domínio com HTTPS (por exemplo, um Application Load Balancer com certificado do ACM) ou rode o
-     login de demonstração apenas localmente.
-3. **Domain:** crie um domínio do Cognito (ex.: `jogai-gamerent`), que vira
-   `jogai-gamerent.auth.sa-east-1.amazoncognito.com`.
-4. **Groups → Create group** `admin` e adicione os usuários administradores.
-5. Anote o *User pool ID* e o *Client ID*.
+| Tela | Ação do Cognito |
+|---|---|
+| Entrar | `InitiateAuth` (`USER_PASSWORD_AUTH`) → `id_token`, `access_token`, `refresh_token`, `sub`, `cognito:groups` |
+| Criar conta | `SignUp` (nome, e-mail, senha com checagem visual dos requisitos) |
+| Confirmar e-mail | `ConfirmSignUp` e `ResendConfirmationCode` |
+| Esqueci minha senha | `ForgotPassword` e `ConfirmForgotPassword` |
+| Primeiro login de conta criada pelo admin | `RespondToAuthChallenge` (`NEW_PASSWORD_REQUIRED`) |
+| Renovação silenciosa | `InitiateAuth` (`REFRESH_TOKEN_AUTH`) 2 min antes do `id_token` vencer |
+| Sair | `GlobalSignOut` (revoga o `refresh_token`) |
+
+Se a API responder `401`, o front tenta `refreshSession()` uma vez e repete a chamada; se não der, encerra a
+sessão e manda para `#/entrar?next=<rota atual>`.
+
+**Criando o User Pool (uma vez, da sua máquina com AWS CLI de administrador):**
+
+```bash
+./infra/setup_cognito.sh
+ADMIN_EMAIL=voce@exemplo.com ./infra/setup_cognito.sh   # depois de criar a conta no site: vira admin
+```
+
+O script é idempotente e cria, em `sa-east-1`:
+
+- User Pool `jogai-gamerent` no plano **Lite** (10.000 usuários ativos/mês grátis), login por e-mail,
+  atributos obrigatórios `email` e `name`, senha com 8+ caracteres, maiúscula, minúscula e número;
+- confirmação **só por e-mail**, com o remetente padrão do Cognito (sem SES, sem SNS/SMS): custo R$ 0,00;
+- App client público `jogai-web`, **sem client secret**, com `ALLOW_USER_PASSWORD_AUTH`,
+  `ALLOW_REFRESH_TOKEN_AUTH` e `ALLOW_USER_SRP_AUTH` (`id_token` de 60 min, `refresh_token` de 30 dias);
+- grupo `admin`.
 
 **Subindo na EC2:**
 
 ```bash
 export COGNITO_USER_POOL_ID=sa-east-1_XXXXXXXXX
 export COGNITO_CLIENT_ID=xxxxxxxxxxxxxxxxxxxxxxxxxx
-export VITE_COGNITO_DOMAIN=jogai-gamerent.auth.sa-east-1.amazoncognito.com
-export VITE_COGNITO_REDIRECT_URI=https://<seu-dominio>/
 export SERVICE_TOKEN=$(openssl rand -hex 32)
 export ADMIN_TOKEN=$(openssl rand -hex 16)
 export CORS_ORIGINS=https://<seu-dominio>
@@ -145,7 +159,7 @@ pelas escritas condicionais no DynamoDB.
 
 ### 6. CloudFront na frente da EC2 (HTTPS)
 
-O Cognito só aceita callback `https` fora de `localhost`, e a EC2 serve HTTP. O CloudFront resolve isso:
+A EC2 serve HTTP. O CloudFront dá HTTPS ao site (senha e tokens do login nunca trafegam em texto puro):
 o navegador fala HTTPS com o CloudFront, e ele busca o site na EC2 por HTTP.
 
 **Origem (EC2):**
@@ -170,8 +184,8 @@ criou a regra (acesso direto pelo IP) e dá **504 para todo mundo pelo CloudFron
 Viewer protocol policy: *Redirect HTTP to HTTPS*. O nginx já manda `no-cache` no `index.html`, cache longo
 em `/assets/` (arquivos com hash) e `no-store` nas respostas da API.
 
-Depois de criar a distribuição, use `https://<id>.cloudfront.net/` em `VITE_COGNITO_REDIRECT_URI`,
-`CORS_ORIGINS` e nas *Allowed callback/sign-out URLs* do App client do Cognito.
+Depois de criar a distribuição, use `https://<id>.cloudfront.net` em `CORS_ORIGINS`. Com o login nativo
+(RF-13) o Cognito não precisa de URLs de callback.
 
 **504 Gateway Timeout:** o CloudFront não alcançou a EC2. Confira, nesta ordem: endereço da origem
 atualizado, protocolo HTTP only, porta igual à do `FRONTEND_PORT`, Security Group liberando o CloudFront e
@@ -190,3 +204,118 @@ cd /opt/gamerent && sudo bash infra/deploy.sh
 O script baixa a `main`, reconstrói as imagens, sobe a stack e espera os healthchecks de todos os serviços
 (catálogo, locações e front-end). Se algo não ficar saudável em 3 minutos, ele mostra os últimos logs e sai
 com erro. Os logs dos containers têm rotação (10 MB × 3 arquivos por serviço).
+
+## 8. Entrega 4 — Failover, Rate Limiting, segredos e monitoramento (RF-12)
+
+Tudo nesta seção cabe no **Free Tier** da AWS: SSM Parameter Store *Standard*, chave gerenciada
+`aws/ssm` do KMS, métricas básicas da EC2 e até 10 alarmes do CloudWatch, 1.000 e-mails/mês no SNS.
+
+### 8.1 Failover entre réplicas no Nginx
+
+[`frontend/nginx.conf`](../frontend/nginx.conf) define:
+
+```nginx
+upstream catalog_backend {
+    server catalog-service:8001   resolve max_fails=2 fail_timeout=10s;
+    server catalog-service-2:8001 resolve max_fails=2 fail_timeout=10s;
+}
+proxy_next_upstream error timeout http_502 http_503 http_504;
+```
+
+- Uma réplica que falha 2 vezes sai do balanceamento por 10 s e volta sozinha quando responde de novo.
+- Erro de conexão, timeout (`proxy_connect_timeout 2s`) ou 502/503/504 fazem o Nginx repetir a mesma
+  requisição na outra réplica: o usuário não vê `502`.
+- `resolve` + `resolver 127.0.0.11` (DNS do Docker): o Nginx sobe mesmo com uma réplica parada e
+  reencontra o container quando ele volta com outro IP.
+- Escritas (`POST`, `PATCH`) que já chegaram a uma réplica nunca são repetidas na outra (comportamento
+  padrão do Nginx para métodos não idempotentes), para não duplicar anúncios.
+
+Teste ao vivo (local ou na EC2):
+
+```bash
+for i in $(seq 1 40); do curl -s -o /dev/null -w '%{http_code} ' http://localhost:8080/api/catalog/games; sleep 0.25; done &
+docker stop gamerent-catalog-1      # todas as respostas continuam 200
+docker start gamerent-catalog-1     # depois de ~10 s ela volta ao balanceamento
+curl -sI http://localhost:8080/api/catalog/health | grep -i x-served-by-node
+```
+
+### 8.2 Rate limiting e cabeçalhos de segurança
+
+- `limit_req` por IP em `/api/`: 10 req/s com rajada de 20; escrita (`POST/PUT/PATCH/DELETE`) 2 req/s
+  com rajada de 5; no máximo 20 conexões simultâneas por IP. Excesso recebe **`429 Too Many Requests`**.
+- Atrás do CloudFront o IP do visitante é o **último** valor do `X-Forwarded-For` (o CloudFront o acrescenta
+  no fim); os valores do começo podem ser forjados e são ignorados.
+- `server_tokens off`, `client_max_body_size 64k` e timeouts curtos de leitura do corpo.
+- [`frontend/nginx/security-headers.conf`](../frontend/nginx/security-headers.conf): `Content-Security-Policy`,
+  `Strict-Transport-Security`, `Permissions-Policy`, `X-Frame-Options`, `X-Content-Type-Options`,
+  `Referrer-Policy` e `X-Request-ID` em todas as respostas.
+- `X-Request-ID`: o Nginx repassa o ID recebido (ou gera um) para os serviços, que o usam como
+  Correlation ID nos logs (#48), e o devolve ao navegador.
+
+```bash
+for i in $(seq 1 60); do curl -s -o /dev/null -w '%{http_code}
+' http://localhost:8080/api/catalog/games; done | sort | uniq -c
+#  ~30 200
+#  ~30 429
+```
+
+### 8.3 Portas dos backends fechadas na EC2
+
+Os `ports` do [`docker-compose.yml`](../docker-compose.yml) usam `${BACKEND_BIND_IP:-127.0.0.1}`: as
+portas `8001`, `8002` e `8003` só escutam no localhost, mesmo num `docker compose up` manual, e o único
+caminho de fora é CloudFront (HTTPS) → Nginx (porta 80). O [`deploy.sh`](deploy.sh) ainda força
+`BACKEND_BIND_IP=127.0.0.1` e, no fim, confere com `ss` e falha se alguma delas estiver aberta em outra
+interface. Os testes locais continuam funcionando por `localhost`; para expor na rede, `BACKEND_BIND_IP=0.0.0.0`.
+
+O `docker-compose.aws.yml` também exige `CORS_ORIGINS` explícito, e o deploy recusa `CORS_ORIGINS=*`.
+
+Teste de fora da AWS: `curl -m 5 http://<ip-publico>:8001/health` deve dar timeout/recusado.
+
+### 8.4 Segredos no SSM Parameter Store (SecureString / KMS)
+
+Da sua máquina (AWS CLI de administrador):
+
+```bash
+./infra/setup_ssm_secrets.sh                                  # gera SERVICE_TOKEN e ADMIN_TOKEN
+COGNITO_USER_POOL_ID=sa-east-1_xxx COGNITO_CLIENT_ID=yyy ./infra/setup_ssm_secrets.sh
+ROTATE=1 ./infra/setup_ssm_secrets.sh                         # troca os tokens
+./infra/setup_iam.sh <EC2_INSTANCE_ID>                         # reaplica a política com SSM + KMS
+```
+
+- `SERVICE_TOKEN` e `ADMIN_TOKEN` ficam como **SecureString** em `/gamerent/prod/` (criptografados pela
+  chave `aws/ssm` do KMS); IDs do Cognito ficam como `String`.
+- A IAM Role da EC2 ganhou só `ssm:GetParameter(s)/GetParametersByPath` em `/gamerent/prod/*` e
+  `kms:Decrypt` condicionado a `kms:ViaService = ssm.sa-east-1.amazonaws.com` e ao ARN desses parâmetros.
+- O deploy carrega os valores com [`load_ssm_env.sh`](load_ssm_env.sh) direto na memória do processo,
+  sem gravar em arquivo, e eles têm prioridade sobre o `.env`. Apague `SERVICE_TOKEN`/`ADMIN_TOKEN` do
+  `/opt/gamerent/.env` depois da migração.
+
+### 8.5 IMDSv2 obrigatório (mitigação de SSRF)
+
+```bash
+./infra/harden_ec2.sh <EC2_INSTANCE_ID>
+```
+
+Aplica `HttpTokens=required` (o serviço de metadados só responde com token obtido por `PUT`, então um SSRF
+com `GET` não rouba as credenciais da IAM Role) e `HttpPutResponseHopLimit=2` (necessário para os
+containers continuarem recebendo as credenciais). Conferência na EC2:
+`curl -s -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/` → `401`.
+
+### 8.6 Alarmes do CloudWatch
+
+```bash
+./infra/setup_cloudwatch.sh <EC2_INSTANCE_ID> voce@exemplo.com   # e-mail é opcional
+```
+
+| Alarme | Métrica | Condição | Ação |
+|---|---|---|---|
+| `gamerent-ec2-cpu-alta` | `AWS/EC2 CPUUtilization` | média > 80% por 2 × 5 min | e-mail (SNS) |
+| `gamerent-ec2-status-check` | `AWS/EC2 StatusCheckFailed` | ≥ 1 | e-mail (SNS) |
+| `gamerent-ec2-auto-recover` | `AWS/EC2 StatusCheckFailed_System` | ≥ 1 por 2 min | **recupera a EC2** em outro hardware + e-mail |
+| `gamerent-sqs-dlq-mensagens` | `AWS/SQS ApproximateNumberOfMessagesVisible` (`gamerent_catalog_dlq`) | ≥ 1 | e-mail (SNS) |
+
+Para mostrar um alarme disparando na apresentação sem estressar a máquina:
+
+```bash
+aws cloudwatch set-alarm-state --region sa-east-1 --alarm-name gamerent-ec2-cpu-alta   --state-value ALARM --state-reason "Teste da apresentação"
+```

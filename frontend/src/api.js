@@ -1,10 +1,35 @@
 const CATALOG = import.meta.env.VITE_CATALOG_URL || '/api/catalog'
 const RENTAL = import.meta.env.VITE_RENTAL_URL || '/api/rental'
 
-// Token do Cognito (id_token) quando o login real estiver ligado; os serviços podem validá-lo depois.
+// Token do Cognito (id_token) quando o login real estiver ligado; os serviços validam com JWKS.
 let authToken = null
 export function setAuthToken(token) {
   authToken = token
+}
+
+// auth.jsx registra { refresh, expired }: em 401 a API tenta renovar a sessão uma vez
+let authHandlers = null
+export function setAuthHandlers(handlers) {
+  authHandlers = handlers
+}
+
+async function send(url, options = {}) {
+  // Token usado NESTA chamada (lido antes do fetch: outra chamada pode renovar enquanto esta está no ar)
+  const sentToken = authToken
+  const res = await fetch(url, withAuth(options))
+  if (res.status !== 401 || !sentToken || !authHandlers) return res
+  // Outra requisição já renovou a sessão: só repete com o token novo, sem outro REFRESH_TOKEN_AUTH
+  if (authToken && authToken !== sentToken) return fetch(url, withAuth(options))
+  const outcome = await authHandlers.refresh() // 'renewed' | 'expired' | 'unavailable'
+  if (outcome === 'renewed' && authToken && authToken !== sentToken) {
+    const retry = await fetch(url, withAuth(options))
+    if (retry.status === 401) authHandlers.expired()
+    return retry
+  }
+  // Refresh token vencido/revogado: limpa e manda para #/entrar?next=<rota atual>.
+  // Falha de rede no refresh ('unavailable') não derruba a sessão: a chamada só falha desta vez.
+  if (outcome === 'expired') authHandlers.expired()
+  return res
 }
 
 function withAuth(options = {}) {
@@ -33,15 +58,41 @@ async function parseBody(res) {
   }
 }
 
+// Nome amigável dos campos nas mensagens de validação (422) do FastAPI/Pydantic
+const FIELD_LABEL = {
+  title: 'Nome do jogo',
+  description: 'Descrição',
+  category: 'Categoria',
+  price_per_day: 'Preço por dia',
+  image_url: 'Foto (link)',
+  owner_name: 'Seu nome',
+  renter_name: 'Nome',
+  renter_email: 'E-mail',
+  max_radius_km: 'Raio de entrega',
+  city: 'Cidade',
+  uf: 'UF',
+  rental_days: 'Dias de aluguel',
+}
+
+function validationMessage(item) {
+  const field = Array.isArray(item?.loc) ? item.loc[item.loc.length - 1] : ''
+  // "Value error, Entrada rejeitada..." -> "Entrada rejeitada..."
+  const msg = String(item?.msg || 'valor inválido').replace(/^Value error,\s*/i, '')
+  const label = FIELD_LABEL[field]
+  return label ? `${label}: ${msg}` : msg
+}
+
 function errorMessage(body, status) {
   if (body && body.detail) {
-    return typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail)
+    if (typeof body.detail === 'string') return body.detail
+    if (Array.isArray(body.detail)) return body.detail.map(validationMessage).join(' · ')
+    return JSON.stringify(body.detail)
   }
   return `Erro HTTP ${status}`
 }
 
 async function request(url, options) {
-  const res = await fetch(url, withAuth(options))
+  const res = await send(url, options)
   const body = await parseBody(res)
   if (!res.ok) {
     const error = new Error(errorMessage(body, res.status))
@@ -94,7 +145,7 @@ export const api = {
         },
       }
     },
-    getGame: (id) => requestData(`${CATALOG}/games/${id}`),
+    getGame: (id) => requestData(`${CATALOG}/games/${encodeURIComponent(id)}`),
     nearby: async ({ lat, lon, maxKm = 10, consistency = 'strong' } = {}) => {
       const response = await request(
         `${CATALOG}/games/nearby${query({
@@ -124,21 +175,35 @@ export const api = {
         body: JSON.stringify(payload),
       }),
     updateStatus: (id, status) =>
-      requestData(`${CATALOG}/games/${id}/status`, {
+      requestData(`${CATALOG}/games/${encodeURIComponent(id)}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status }),
       }),
+    updateGame: (id, payload) =>
+      requestData(`${CATALOG}/games/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    deleteGame: (id) => requestData(`${CATALOG}/games/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  },
+  locations: {
+    // Todos os municípios do IBGE (com coordenadas) e consulta de CEP, servidos pelo catalog-service
+    cities: () => requestData(`${CATALOG}/locations/cities`),
+    cep: (cep) => requestData(`${CATALOG}/locations/cep/${cep}`),
   },
   rental: {
     health: () => requestData(`${RENTAL}/health`),
     discovery: () => requestData(`${RENTAL}/discovery`),
-    listRentals: async ({ renterEmail, gameId, status } = {}) => {
+    listRentals: async ({ renterEmail, gameId, status, role, ownerId } = {}) => {
       const response = await request(
         `${RENTAL}/rentals${query({
           renter_email: renterEmail,
           game_id: gameId,
           status,
+          role,
+          owner_id: ownerId,
         })}`
       )
       return {
@@ -155,14 +220,11 @@ export const api = {
       return { ...response.body, _meta: response.meta }
     },
     createRentalRaw: async (payload) => {
-      const res = await fetch(
-        `${RENTAL}/rentals`,
-        withAuth({
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        })
-      )
+      const res = await send(`${RENTAL}/rentals`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
       const body = await parseBody(res)
       return {
         ok: res.ok,

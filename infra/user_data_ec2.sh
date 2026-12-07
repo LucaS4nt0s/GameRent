@@ -30,8 +30,8 @@ fi
 
 # Produção exige o login Cognito e os segredos internos (ver infra/README.md).
 if [ ! -f /opt/gamerent/.env ]; then
-  echo "ERRO: crie /opt/gamerent/.env com COGNITO_USER_POOL_ID, COGNITO_CLIENT_ID," >&2
-  echo "VITE_COGNITO_DOMAIN, VITE_COGNITO_REDIRECT_URI, SERVICE_TOKEN e ADMIN_TOKEN." >&2
+  echo "ERRO: crie /opt/gamerent/.env (modelo em .env.example) com VITE_COGNITO_REDIRECT_URI e CORS_ORIGINS." >&2
+  echo "SERVICE_TOKEN, ADMIN_TOKEN e os IDs do Cognito vêm do SSM (infra/setup_ssm_secrets.sh)." >&2
   echo "O Docker está pronto; depois rode o docker compose manualmente." >&2
   exit 1
 fi
@@ -42,6 +42,9 @@ set +a
 # Sobe as 2 réplicas do catalog-service + rental-service + frontend usando o DynamoDB gerenciado.
 # As credenciais vêm da IAM Role da instância (ver infra/setup_iam.sh) — nada de chaves no disco.
 export AWS_REGION=sa-east-1
+# Segredos do SSM Parameter Store (infra/setup_ssm_secrets.sh) e backends só em 127.0.0.1 (RF-12)
+. infra/load_ssm_env.sh
+export BACKEND_BIND_IP=127.0.0.1
 docker compose -f docker-compose.yml -f docker-compose.aws.yml up -d --build
 
 echo "=== Servidor AWS EC2 configurado com sucesso para o GameRent ==="

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { DEFAULT_CITY, nearestCity } from '../data/cities.js'
+import { loadCities } from './places.js'
 
 const KEY = 'jogai.location'
 
@@ -8,7 +9,7 @@ function load() {
     const saved = JSON.parse(localStorage.getItem(KEY) || 'null')
     if (saved && Number.isFinite(saved.lat) && Number.isFinite(saved.lon)) return saved
   } catch {
-    // sem armazenamento: começa pela cidade padrão
+    // sem armazenamento: começa pela cidade padrão (marcada como 'default' para a tela pedir a cidade)
   }
   return { lat: DEFAULT_CITY.lat, lon: DEFAULT_CITY.lon, label: DEFAULT_CITY.label, source: 'default' }
 }
@@ -61,7 +62,7 @@ export function useUserLocation() {
     setGpsError('')
     try {
       const { lat, lon } = await getGpsPosition()
-      const city = nearestCity(lat, lon)
+      const city = nearestCity(lat, lon, await loadCities())
       setLocation({ lat, lon, label: city ? city.label : 'sua localização', source: 'gps' })
       return true
     } catch (err) {
@@ -92,5 +93,8 @@ export function useUserLocation() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  return { location, locating, gpsError, useGps, useCity }
+  // Primeiro acesso: ainda não sabemos a cidade; a vitrine pede a escolha em vez de assumir São Paulo
+  const needsChoice = location.source === 'default'
+
+  return { location, locating, gpsError, useGps, useCity, needsChoice }
 }
