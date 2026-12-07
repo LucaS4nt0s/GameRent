@@ -238,3 +238,51 @@ export const api = {
       requestData(`${RENTAL}/rentals/${id}/return`, { method: 'POST' }),
   },
 }
+
+/*
+ * Laboratório da Entrega 4 (/admin): chamadas que nunca lançam erro, para o painel
+ * mostrar ao vivo o status HTTP (200, 401, 429, 502...), o nó que respondeu e o X-Request-ID.
+ */
+async function probe(url, { auth = true, headers = {}, method = 'GET', json } = {}) {
+  const started = performance.now()
+  try {
+    const options = { method, headers: { ...headers }, cache: 'no-store' }
+    if (json !== undefined) {
+      options.headers['Content-Type'] = 'application/json'
+      options.body = JSON.stringify(json)
+    }
+    const res = await fetch(url, auth ? withAuth(options) : options)
+    const body = await parseBody(res)
+    return {
+      ok: res.ok,
+      status: res.status,
+      body,
+      error: res.ok ? null : errorMessage(body, res.status),
+      node: res.headers.get('X-Served-By-Node') || (body && body.instance_id) || '',
+      requestId: res.headers.get('X-Request-ID') || '',
+      ms: performance.now() - started,
+    }
+  } catch (err) {
+    return { ok: false, status: 'REDE', body: null, error: err.message, node: '', requestId: '', ms: performance.now() - started }
+  }
+}
+
+export const lab = {
+  catalogHealth: () => probe(`${CATALOG}/health`),
+  rentalHealth: () => probe(`${RENTAL}/health`),
+  catalogMetrics: () => probe(`${CATALOG}/metrics`),
+  rentalMetrics: () => probe(`${RENTAL}/metrics`),
+  // Teste de resiliência: o rental-service consulta o catálogo por um jogo que não existe.
+  // Catálogo no ar -> 404 (nada é criado). Catálogo fora -> 503 e o Circuit Breaker conta a falha;
+  // depois de CB_FAILURE_THRESHOLD falhas, abre e responde na hora sem chamar o catálogo.
+  rentalCallsCatalog: () =>
+    probe(`${RENTAL}/rentals`, {
+      method: 'POST',
+      json: { game_id: 999999999, renter_name: 'Teste de resiliência', renter_email: 'resiliencia@gamerent.test', rental_days: 1 },
+    }),
+  // Teste de auditoria: credencial propositalmente inválida, deve gerar 401/403 e [SECURITY_AUDIT].
+  // Vai no rental-service (instância única): no catálogo o Nginx alterna as réplicas e cada uma tem
+  // seus contadores em memória, então antes/depois poderiam ler réplicas diferentes.
+  forgedAdminCall: () =>
+    probe(`${RENTAL}/metrics`, { auth: false, headers: { Authorization: 'Bearer token-forjado-para-teste', 'X-Admin-Token': 'token-errado' } }),
+}

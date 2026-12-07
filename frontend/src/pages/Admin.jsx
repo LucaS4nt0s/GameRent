@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api.js'
 import { STATUS_LABEL, brl } from '../utils/format.js'
+import AdminLab from './AdminLab.jsx'
 
 /*
  * Área do administrador: o Laboratório de Sistemas Distribuídos da apresentação.
@@ -12,6 +13,7 @@ const TABS = [
   ['discovery', 'Service discovery'],
   ['bench', 'Forte × Eventual'],
   ['acervo', 'Acervo (técnico)'],
+  ['entrega4', 'Entrega 4: falhas & segurança'],
 ]
 
 function modeLabel(mode) {
@@ -89,6 +91,12 @@ export default function Admin({ notify }) {
       {tab === 'discovery' && <Discovery />}
       {tab === 'bench' && <Benchmark notify={notify} />}
       {tab === 'acervo' && <Inventory games={games} meta={meta} reload={loadGames} notify={notify} />}
+      {tab === 'entrega4' && (
+        <section aria-label="Laboratório Entrega 4 — Tolerância a Falhas & Segurança">
+          <h2 className="lab-title">Laboratório Entrega 4 — Tolerância a Falhas &amp; Segurança</h2>
+          <AdminLab notify={notify} />
+        </section>
+      )}
     </main>
   )
 }
