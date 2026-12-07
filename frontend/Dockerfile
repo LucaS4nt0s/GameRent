@@ -10,16 +10,18 @@ COPY . .
 # Variáveis do Vite são lidas no build (ver README, seção "Front-end").
 ARG VITE_AUTH_PROVIDER=local
 ARG VITE_ADMIN_EMAILS=
-ARG VITE_COGNITO_DOMAIN=
+# Login nativo (RF-13): só a região e o App client público; não há Hosted UI nem URL de retorno
+ARG VITE_COGNITO_REGION=sa-east-1
 ARG VITE_COGNITO_CLIENT_ID=
-ARG VITE_COGNITO_REDIRECT_URI=
-ENV VITE_AUTH_PROVIDER=$VITE_AUTH_PROVIDER     VITE_ADMIN_EMAILS=$VITE_ADMIN_EMAILS     VITE_COGNITO_DOMAIN=$VITE_COGNITO_DOMAIN     VITE_COGNITO_CLIENT_ID=$VITE_COGNITO_CLIENT_ID     VITE_COGNITO_REDIRECT_URI=$VITE_COGNITO_REDIRECT_URI
+ENV VITE_AUTH_PROVIDER=$VITE_AUTH_PROVIDER     VITE_ADMIN_EMAILS=$VITE_ADMIN_EMAILS     VITE_COGNITO_REGION=$VITE_COGNITO_REGION     VITE_COGNITO_CLIENT_ID=$VITE_COGNITO_CLIENT_ID
 
 RUN npm run build
 
-FROM nginx:alpine
+# 1.28+: a diretiva "resolve" no upstream só existe no Nginx OSS >= 1.27.3
+FROM nginx:1.28-alpine
 
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY nginx/security-headers.conf nginx/proxy-common.conf /etc/nginx/snippets/
 COPY --from=build /app/dist /usr/share/nginx/html
 
 EXPOSE 80

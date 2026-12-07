@@ -50,6 +50,12 @@ jobs:
           CATALOG_REQUESTS_QUEUE_NAME: ci_e3_catalog_requests
           RENTAL_RESPONSES_QUEUE_NAME: ci_e3_rental_responses
         run: python scripts/test_entrega3.py
+      - name: Bateria da Entrega 4
+        env:
+          CATALOG_REQUESTS_QUEUE_NAME: ci_e4_catalog_requests
+          RENTAL_RESPONSES_QUEUE_NAME: ci_e4_rental_responses
+          CATALOG_DLQ_NAME: ci_e4_catalog_dlq
+        run: python scripts/test_entrega4.py
 
   compose:
     name: Docker Compose (config)
@@ -62,4 +68,6 @@ jobs:
         run: |
           cp .env.example .env
           sed -i 's/^COGNITO_CLIENT_ID=$/COGNITO_CLIENT_ID=exemplo/; s/^VITE_COGNITO_DOMAIN=$/VITE_COGNITO_DOMAIN=exemplo.auth.sa-east-1.amazoncognito.com/; s/^SERVICE_TOKEN=$/SERVICE_TOKEN=exemplo/' .env
+          # Na AWS os segredos vêm do SSM (infra/load_ssm_env.sh); no CI usamos valores de exemplo
+          echo 'SERVICE_TOKEN=exemplo' >> .env
           docker compose -f docker-compose.yml -f docker-compose.aws.yml config -q

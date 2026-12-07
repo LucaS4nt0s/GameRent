@@ -1,9 +1,10 @@
 from datetime import datetime, timezone
 from enum import Enum
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import naming
+from security_validators import SafeEmail, SafeStr
 
 class RentalStatus(str, Enum):
     CONFIRMED = "CONFIRMED"
@@ -11,10 +12,10 @@ class RentalStatus(str, Enum):
     COMPLETED = "COMPLETED"
 
 class RentalCreateRequest(BaseModel):
-    renter_name: str = Field(..., min_length=1, example="João da Silva")
-    renter_email: str = Field(..., min_length=3, example="joao.silva@exemplo.com")
+    renter_name: SafeStr = Field(..., min_length=1, max_length=100, example="João da Silva")
+    renter_email: SafeEmail = Field(..., example="joao.silva@exemplo.com")
     game_id: int = Field(..., gt=0, example=1)
-    rental_days: int = Field(..., gt=0, le=365, example=3)
+    rental_days: int = Field(..., ge=1, le=30, example=3)
     lamport_clock: Optional[int] = Field(None, ge=0, description="Relógio de Lamport opcional enviado no payload")
 
 class RentalResponse(BaseModel):
@@ -23,6 +24,8 @@ class RentalResponse(BaseModel):
     game_id: int
     game_urn: str = ""
     game_title: str
+    owner_id: str = ""
+    owner_name: str = ""
     renter_name: str
     renter_email: str
     rental_days: int
@@ -33,6 +36,11 @@ class RentalResponse(BaseModel):
     created_at: str
     returned_at: Optional[str] = None
     served_by_node: str = ""
+
+    @field_validator("owner_id", "owner_name", mode="before")
+    @classmethod
+    def _none_str_to_empty(cls, v):
+        return "" if v is None else v
 
     def model_post_init(self, __context) -> None:
         if not self.urn:
@@ -78,5 +86,7 @@ class DiscoveryResponse(BaseModel):
     internal_domain: Optional[str] = None
     dns: List[dict] = Field(default_factory=list)
     urn_schema: dict = Field(default_factory=dict)
+    # Resiliência S2S (RF-08 / issue #46)
+    circuit_breaker: Optional[dict] = None
 
 

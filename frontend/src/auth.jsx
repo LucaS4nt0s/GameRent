@@ -1,32 +1,35 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
-import { setAuthToken } from './api.js'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { setAuthHandlers, setAuthToken } from './api.js'
+import { cognito } from './cognito.js'
 
 /*
  * Autenticação com dois provedores, escolhidos por VITE_AUTH_PROVIDER:
- *  - "local" (padrão): login de demonstração guardado no navegador. Não é segurança real;
- *    serve para desenvolvimento e para a apresentação enquanto o Cognito não existe.
- *  - "cognito": Hosted UI do Amazon Cognito com Authorization Code + PKCE (sem bibliotecas extras).
- *    Admin = usuário no grupo "admin" do User Pool (claim cognito:groups do id_token).
+ *  - "cognito" (produção): login nativo nas telas do Jogaí usando a API do Amazon Cognito
+ *    (InitiateAuth, SignUp, ConfirmSignUp, ForgotPassword...). O id_token vai no
+ *    Authorization: Bearer das chamadas e é validado pelos serviços (RS256 + JWKS).
+ *    O refresh_token renova a sessão em silêncio antes do id_token vencer.
+ *    Admin = usuário no grupo "admin" do User Pool (claim cognito:groups).
+ *  - "local": login de demonstração guardado no navegador, sem senha. Só para desenvolvimento
+ *    offline e para o CI; não é segurança real.
  */
 const PROVIDER = (import.meta.env.VITE_AUTH_PROVIDER || 'local').toLowerCase()
 const ADMIN_EMAILS = (import.meta.env.VITE_ADMIN_EMAILS || 'admin@jogai.test')
   .split(',')
   .map((email) => email.trim().toLowerCase())
   .filter(Boolean)
-const COGNITO = {
-  domain: (import.meta.env.VITE_COGNITO_DOMAIN || '').replace(/^https?:\/\//, '').replace(/\/$/, ''),
-  clientId: import.meta.env.VITE_COGNITO_CLIENT_ID || '',
-  redirectUri: import.meta.env.VITE_COGNITO_REDIRECT_URI || `${window.location.origin}/`,
-}
 const SESSION_KEY = 'jogai.session'
-const VERIFIER_KEY = 'jogai.pkce'
+export const EXPIRED_KEY = 'jogai.sessionExpired'
+// Renova o id_token quando faltar este tempo para vencer
+const REFRESH_AHEAD_MS = 2 * 60 * 1000
 
 const AuthContext = createContext(null)
 
 function readSession() {
   try {
     const session = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null')
-    if (session?.expiresAt && Date.now() > session.expiresAt) return null
+    if (!session || session.provider !== PROVIDER) return null
+    // Token vencido sem refresh_token: sessão acabou. Com refresh_token, o efeito abaixo renova.
+    if (session.expiresAt && Date.now() > session.expiresAt && !session.refreshToken) return null
     return session
   } catch {
     return null
@@ -42,99 +45,109 @@ function saveSession(session) {
   }
 }
 
-function base64url(bytes) {
-  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '')
-}
-
-function decodeJwt(token) {
-  const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
-  const json = decodeURIComponent(
-    atob(payload)
-      .split('')
-      .map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`)
-      .join('')
-  )
-  return JSON.parse(json)
-}
-
-async function cognitoRedirect() {
-  const verifier = base64url(crypto.getRandomValues(new Uint8Array(48)))
-  const challenge = base64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)))
-  sessionStorage.setItem(VERIFIER_KEY, verifier)
-  sessionStorage.setItem('jogai.after', window.location.hash || '#/')
-  const params = new URLSearchParams({
-    response_type: 'code',
-    client_id: COGNITO.clientId,
-    redirect_uri: COGNITO.redirectUri,
-    scope: 'openid email profile',
-    code_challenge_method: 'S256',
-    code_challenge: challenge,
-  })
-  window.location.assign(`https://${COGNITO.domain}/oauth2/authorize?${params}`)
-}
-
-async function cognitoExchange(code) {
-  const body = new URLSearchParams({
-    grant_type: 'authorization_code',
-    client_id: COGNITO.clientId,
-    code,
-    redirect_uri: COGNITO.redirectUri,
-    code_verifier: sessionStorage.getItem(VERIFIER_KEY) || '',
-  })
-  const res = await fetch(`https://${COGNITO.domain}/oauth2/token`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body,
-  })
-  if (!res.ok) throw new Error('Não foi possível concluir o login no Cognito.')
-  const tokens = await res.json()
-  const claims = decodeJwt(tokens.id_token)
-  const groups = claims['cognito:groups'] || []
-  return {
-    provider: 'cognito',
-    id: claims.sub,
-    email: claims.email,
-    name: claims.name || claims.given_name || claims.email,
-    isAdmin: groups.includes('admin'),
-    token: tokens.id_token,
-    expiresAt: claims.exp * 1000,
-  }
-}
-
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(readSession)
-  const [error, setError] = useState('')
+  // Token disponível já na primeira requisição, antes de qualquer efeito rodar
+  const [user, setUser] = useState(() => {
+    const session = readSession()
+    setAuthToken(session?.token || null)
+    return session
+  })
+  const userRef = useRef(user)
+  const refreshing = useRef(null)
 
-  useEffect(() => {
-    setAuthToken(user?.token || null)
-  }, [user])
-
-  // Volta do Hosted UI do Cognito com ?code=
-  useEffect(() => {
-    if (PROVIDER !== 'cognito') return
-    const code = new URLSearchParams(window.location.search).get('code')
-    if (!code) return
-    cognitoExchange(code)
-      .then((session) => {
-        saveSession(session)
-        setUser(session)
-      })
-      .catch((err) => setError(err.message))
-      .finally(() => {
-        const after = sessionStorage.getItem('jogai.after') || '#/'
-        window.history.replaceState({}, '', `${window.location.pathname}${after}`)
-        window.dispatchEvent(new HashChangeEvent('hashchange'))
-      })
+  const apply = useCallback((session) => {
+    userRef.current = session
+    saveSession(session)
+    setUser(session)
+    setAuthToken(session?.token || null)
   }, [])
+
+  // Sessão vencida/revogada: limpa e manda para #/entrar?next=<rota atual>, avisando o motivo
+  const expire = useCallback(() => {
+    if (!userRef.current) return
+    const here = window.location.hash.replace(/^#/, '') || '/'
+    try {
+      sessionStorage.setItem(EXPIRED_KEY, '1')
+    } catch {
+      // sem armazenamento: só não mostra o aviso
+    }
+    apply(null)
+    // Depois do render: páginas protegidas já redirecionam sozinhas; as públicas vão para o login aqui
+    setTimeout(() => {
+      const now = window.location.hash.replace(/^#/, '') || '/'
+      if (!now.startsWith('/entrar')) window.location.hash = `/entrar?next=${encodeURIComponent(here)}`
+    }, 0)
+  }, [apply])
+
+  // Renovação silenciosa (REFRESH_TOKEN_AUTH). Várias chamadas ao mesmo tempo compartilham a mesma promessa.
+  const refreshSession = useCallback(async () => {
+    const current = userRef.current
+    if (!current || current.provider !== 'cognito' || !current.refreshToken) return null
+    if (!refreshing.current) {
+      refreshing.current = cognito
+        .refresh(current.refreshToken)
+        .then((next) => {
+          apply(next)
+          return next
+        })
+        .catch((err) => {
+          // Refresh token revogado ou vencido (30 dias): encerra a sessão
+          if (err.type === 'NotAuthorizedException') expire()
+          throw err
+        })
+        .finally(() => {
+          refreshing.current = null
+        })
+    }
+    return refreshing.current
+  }, [apply, expire])
+
+  const logout = useCallback(() => {
+    const current = userRef.current
+    if (current?.provider === 'cognito' && current.accessToken) cognito.signOut(current.accessToken)
+    apply(null)
+  }, [apply])
+
+  // api.js: em 401 tenta renovar uma vez; se o Cognito recusar, avisa que a sessão expirou
+  useEffect(() => {
+    setAuthHandlers({
+      // 'expired' só quando o Cognito recusa o refresh token; erro de rede vira 'unavailable'
+      refresh: async () => {
+        try {
+          return (await refreshSession()) ? 'renewed' : 'expired'
+        } catch (err) {
+          return err?.type === 'NotAuthorizedException' ? 'expired' : 'unavailable'
+        }
+      },
+      expired: expire,
+    })
+    return () => setAuthHandlers(null)
+  }, [refreshSession, expire])
+
+  // Agenda a renovação antes do vencimento (e renova já, se o token guardado estiver vencido)
+  useEffect(() => {
+    if (!user || user.provider !== 'cognito' || !user.refreshToken || !user.expiresAt) return undefined
+    const wait = Math.max(0, user.expiresAt - Date.now() - REFRESH_AHEAD_MS)
+    const timer = setTimeout(() => refreshSession().catch(() => {}), wait)
+    return () => clearTimeout(timer)
+  }, [user, refreshSession])
+
+  // Ao voltar para a aba depois de muito tempo (timers podem ter sido congelados pelo navegador)
+  useEffect(() => {
+    const onVisible = () => {
+      const current = userRef.current
+      if (!document.hidden && current?.provider === 'cognito' && current.expiresAt - Date.now() < REFRESH_AHEAD_MS) {
+        refreshSession().catch(() => {})
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [refreshSession])
 
   const value = useMemo(
     () => ({
       user,
       provider: PROVIDER,
-      error,
       loginLocal({ name, email }) {
         const cleanEmail = email.trim().toLowerCase()
         const session = {
@@ -145,28 +158,33 @@ export function AuthProvider({ children }) {
           isAdmin: ADMIN_EMAILS.includes(cleanEmail),
           token: null,
         }
-        saveSession(session)
-        setUser(session)
+        apply(session)
         return session
       },
+      // Cognito: devolve { session } ou { challenge } (ex.: NEW_PASSWORD_REQUIRED)
+      async signIn(email, password) {
+        const result = await cognito.signIn(email.trim().toLowerCase(), password)
+        if (result.session) apply(result.session)
+        return result
+      },
+      async completeNewPassword(email, password, challengeSession, name) {
+        const session = await cognito.completeNewPassword(email.trim().toLowerCase(), password, challengeSession, name)
+        apply(session)
+        return session
+      },
+      signUp: (name, email, password) => cognito.signUp(name.trim(), email.trim().toLowerCase(), password),
+      confirmSignUp: (email, code) => cognito.confirmSignUp(email.trim().toLowerCase(), code.trim()),
+      resendCode: (email) => cognito.resendCode(email.trim().toLowerCase()),
+      forgotPassword: (email) => cognito.forgotPassword(email.trim().toLowerCase()),
+      confirmForgotPassword: (email, code, password) => cognito.confirmForgotPassword(email.trim().toLowerCase(), code.trim(), password),
+      refreshSession,
       updateName(name) {
-        setUser((current) => {
-          const next = { ...current, name }
-          saveSession(next)
-          return next
-        })
+        const next = { ...userRef.current, name }
+        apply(next)
       },
-      loginCognito: cognitoRedirect,
-      logout() {
-        saveSession(null)
-        setUser(null)
-        if (PROVIDER === 'cognito' && COGNITO.domain) {
-          const params = new URLSearchParams({ client_id: COGNITO.clientId, logout_uri: COGNITO.redirectUri })
-          window.location.assign(`https://${COGNITO.domain}/logout?${params}`)
-        }
-      },
+      logout,
     }),
-    [user, error]
+    [user, apply, refreshSession, logout]
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

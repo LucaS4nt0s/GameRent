@@ -10,7 +10,7 @@ import { navigate } from '../router.js'
 
 const POLL_MS = 5000
 
-export default function Home({ loc, onRent, refreshKey, myRentals = [], onReturn, returning = '' }) {
+export default function Home({ loc, user, onRent, refreshKey, myRentals = [], onReturn, returning = '' }) {
   const { location } = loc
   const [radius, setRadius] = useState(10)
   const [games, setGames] = useState([])
@@ -30,7 +30,8 @@ export default function Home({ loc, onRent, refreshKey, myRentals = [], onReturn
       try {
         const data = await api.catalog.nearby({ lat: location.lat, lon: location.lon, maxKm: radius })
         if (!stopped) {
-          setGames(data.items)
+          // Jogos pausados (MAINTENANCE) nunca aparecem na vitrine; o dono os vê em Meus jogos
+          setGames(data.items.filter((g) => g.status !== 'MAINTENANCE'))
           setError('')
         }
       } catch (err) {
@@ -55,6 +56,7 @@ export default function Home({ loc, onRent, refreshKey, myRentals = [], onReturn
     .map(([g]) => g)
   const available = games.filter((g) => g.status === 'AVAILABLE').length
   const city = location.source === 'gps' ? `perto de ${location.label}` : `em ${location.label.split(',')[0]}`
+  const needsChoice = loc.needsChoice
 
   useEffect(() => {
     if (!categories.includes(category)) setCategory('Todos')
@@ -62,17 +64,21 @@ export default function Home({ loc, onRent, refreshKey, myRentals = [], onReturn
 
   return (
     <>
-      <BoxStory cityLabel={location.label.split(',')[0]} onFindGames={() => document.getElementById('buscar')?.scrollIntoView({ behavior: 'smooth' })} />
+      <BoxStory cityLabel={needsChoice ? 'sua cidade' : location.label.split(',')[0]} onFindGames={() => document.getElementById('buscar')?.scrollIntoView({ behavior: 'smooth' })} />
 
       <section className="search-band" id="buscar">
         <div className="wrap">
-          <Reveal className="search-card">
+          <Reveal className={`search-card ${needsChoice ? 'needs-city' : ''}`}>
             <div>
-              <span className="kicker on-dark">Busca por cidade</span>
+              <span className="kicker on-dark">{needsChoice ? 'Primeiro passo: onde você está?' : 'Busca por cidade ou CEP'}</span>
               <h2>
                 Em que cidade é <em>a mesa</em> hoje?
               </h2>
-              <p className="search-sub">Use o GPS do celular ou escolha a cidade. Mostramos só a distância, nunca o endereço de quem aluga.</p>
+              <p className="search-sub">
+                {needsChoice
+                  ? 'Escolha sua cidade, digite o CEP ou use o GPS para ver os jogos perto de você. Enquanto isso, mostramos jogos de São Paulo como exemplo.'
+                  : 'Use o GPS do celular, escolha qualquer cidade do Brasil ou digite o CEP. Mostramos só a distância, nunca o endereço de quem aluga.'}
+              </p>
             </div>
             <CitySearch
               location={location}
@@ -92,9 +98,9 @@ export default function Home({ loc, onRent, refreshKey, myRentals = [], onReturn
         <Reveal className="sec-head">
           <div>
             <span className="kicker">
-              {loading ? 'Procurando jogos…' : `${available} ${available === 1 ? 'jogo disponível' : 'jogos disponíveis'} ${city}`}
+              {loading ? 'Procurando jogos…' : needsChoice ? `Exemplo: ${available} ${available === 1 ? 'jogo disponível' : 'jogos disponíveis'} em São Paulo` : `${available} ${available === 1 ? 'jogo disponível' : 'jogos disponíveis'} ${city}`}
             </span>
-            <h2>Perto de você, até {radius} km</h2>
+            <h2>{needsChoice ? 'Escolha sua cidade para ver o que tem perto' : `Perto de você, até ${radius} km`}</h2>
           </div>
           {categories.length > 2 && (
             <div className="filters" role="tablist" aria-label="Categoria">
@@ -137,6 +143,7 @@ export default function Home({ loc, onRent, refreshKey, myRentals = [], onReturn
               <GameCard
                 key={game.id}
                 game={game}
+                user={user}
                 featured={i === 0 && shown.length >= 4}
                 delay={(i % 4) * 0.07}
                 onRent={onRent}
