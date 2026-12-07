@@ -47,7 +47,8 @@ export default function GameCard({ game, user, featured = false, delay = 0, onRe
 }
 
 // Botão principal do jogo, igual no card e na página de detalhes
-export function RentAction({ game, mine, myRental, onRent, onReturn, returning = '', big = false }) {
+// blocked: motivo para não deixar alugar ainda (ex.: fora do raio de atendimento); vira o texto do botão
+export function RentAction({ game, mine, myRental, onRent, onReturn, returning = '', big = false, blocked = '' }) {
   const available = game.status === 'AVAILABLE'
   const cls = big ? 'btn btn-brick' : 'rent'
   if (mine) {
@@ -65,8 +66,8 @@ export function RentAction({ game, mine, myRental, onRent, onReturn, returning =
     )
   }
   return (
-    <button className={cls} type="button" disabled={!available} onClick={() => onRent(game)}>
-      {available ? 'Alugar' : 'Indisponível'}
+    <button className={cls} type="button" disabled={!available || Boolean(blocked)} onClick={() => onRent(game)}>
+      {!available ? 'Indisponível' : blocked || 'Alugar'}
     </button>
   )
 }

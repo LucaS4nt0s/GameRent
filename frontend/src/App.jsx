@@ -150,10 +150,10 @@ function Shell() {
     const section = path.split('/')[2] || 'locacoes'
     if (!ACCOUNT_SECTIONS.includes(section) || path.split('/').length > 3) page = <NotFound />
     else page = user ? <Account section={section} notify={notify} onChanged={() => setRefreshKey((k) => k + 1)} /> : <Redirect to={loginPath(path)} />
-  } else if (/^\/jogo\/[^/]+$/.test(path)) {
+  } else if (/^\/jogo\/\d+$/.test(path)) {
     page = (
       <GameDetail
-        id={decodeURIComponent(path.split('/')[2])}
+        id={path.split('/')[2]}
         user={user}
         loc={loc}
         refreshKey={refreshKey}

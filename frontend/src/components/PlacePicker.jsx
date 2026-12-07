@@ -7,7 +7,7 @@ import { getGpsPosition } from '../utils/location.js'
  * Escolha de onde o jogo fica no formulário de anúncio: GPS, cidade (qualquer município do IBGE) ou CEP.
  * value = { lat, lon, label } | null
  */
-export default function PlacePicker({ value, onChange, error, onError, keepLabel }) {
+export default function PlacePicker({ value, onChange, error, onError, keepLabel, onTextChange }) {
   const cities = useCities()
   const [text, setText] = useState('')
   const [busy, setBusy] = useState('')
@@ -55,6 +55,7 @@ export default function PlacePicker({ value, onChange, error, onError, keepLabel
               onChange(null)
               onError('')
               setText(e.target.value)
+              onTextChange?.(e.target.value)
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && cep) {

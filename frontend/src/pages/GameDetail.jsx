@@ -11,6 +11,8 @@ const POLL_MS = 5000
 export default function GameDetail({ id, user, loc, refreshKey, myRentals = [], onRent, onReturn, returning = '' }) {
   const [game, setGame] = useState(null)
   const [distance, setDistance] = useState(null)
+  // 'checking' | 'in' (dentro dos dois raios) | 'out' (fora) | 'unknown' (busca falhou: não bloqueia)
+  const [reach, setReach] = useState('checking')
   const [error, setError] = useState('')
   const { lat, lon } = loc.location
 
@@ -41,20 +43,29 @@ export default function GameDetail({ id, user, loc, refreshKey, myRentals = [], 
   }, [id, refreshKey])
 
   // A API pública não expõe a posição do jogo: a distância vem da busca por proximidade
+  // A busca por proximidade já aplica o raio do locador (max_radius_km): se o jogo não volta, está fora.
   useEffect(() => {
     let alive = true
     setDistance(null)
+    if (loc.needsChoice) {
+      // Ainda sem cidade escolhida: não calcula distância a partir do local padrão
+      setReach('unknown')
+      return undefined
+    }
+    setReach('checking')
     api.catalog
       .nearby({ lat, lon, maxKm: 500 })
       .then((data) => {
+        if (!alive) return
         const hit = data.items.find((g) => String(g.id) === String(id))
-        if (alive && hit) setDistance(hit.distance_km)
+        setDistance(hit ? hit.distance_km : null)
+        setReach(hit ? 'in' : 'out')
       })
-      .catch(() => {})
+      .catch(() => alive && setReach('unknown'))
     return () => {
       alive = false
     }
-  }, [id, lat, lon])
+  }, [id, lat, lon, loc.needsChoice])
 
   if (error === 'notfound') {
     return (
@@ -84,6 +95,7 @@ export default function GameDetail({ id, user, loc, refreshKey, myRentals = [], 
   const myRental = myRentals.find((r) => String(r.game_id) === String(game.id))
   const place = [game.city, game.uf].filter(Boolean).join(', ')
   const status = myRental ? 'Com você' : STATUS_LABEL[game.status] || game.status
+  const blocked = loc.needsChoice ? 'Escolha sua cidade' : reach === 'out' ? 'Fora da sua região' : reach === 'checking' ? 'Verificando…' : ''
 
   return (
     <main className="wrap detail">
@@ -115,10 +127,16 @@ export default function GameDetail({ id, user, loc, refreshKey, myRentals = [], 
             <span className="price">
               {brl(game.price_per_day)} <small>/dia</small>
             </span>
-            <RentAction big game={game} mine={mine} myRental={myRental} onRent={onRent} onReturn={onReturn} returning={returning} />
+            <RentAction big game={game} mine={mine} myRental={myRental} onRent={onRent} onReturn={onReturn} returning={returning} blocked={blocked} />
           </div>
           {mine && <p className="hint">Este jogo é seu: edite, pause ou exclua em Meus jogos.</p>}
           {!mine && !myRental && game.status === 'RENTED' && <p className="hint">Alguém está com esse jogo agora. Volte em alguns dias.</p>}
+          {!mine && !myRental && loc.needsChoice && <p className="hint">Escolha sua cidade ou CEP no topo da página para ver a distância e se o jogo chega até você.</p>}
+          {!mine && !myRental && !loc.needsChoice && reach === 'out' && (
+            <p className="hint">
+              Esse jogo fica fora da área atendida pelo dono{game.max_radius_km ? ` (até ${game.max_radius_km} km)` : ''}. Troque a cidade no topo da página se for buscar em outro lugar.
+            </p>
+          )}
           <p className="fine">Mostramos só a distância até o jogo, nunca o endereço de quem anuncia.</p>
         </div>
       </div>

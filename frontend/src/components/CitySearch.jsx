@@ -11,11 +11,15 @@ export default function CitySearch({ location, locating, gpsError, onGps, onCity
   const [active, setActive] = useState(0)
   const [error, setError] = useState('')
   const [cepBusy, setCepBusy] = useState(false)
+  // Texto do lugar já resolvido: buscar de novo (ex.: só mudou o raio) não refaz a busca da cidade,
+  // senão "Bom Jesus, RN (CEP 59270-000)" viraria outra Bom Jesus ou perderia as coordenadas do CEP
+  const [resolved, setResolved] = useState(location.source === 'city' ? location.label : '')
   const cep = isCep(text)
   const hits = cep ? [] : searchPlaces(cities, text)
 
   function pick(city) {
     setText(city.label)
+    setResolved(city.label)
     setOpen(false)
     setError('')
     onCity(city)
@@ -23,12 +27,20 @@ export default function CitySearch({ location, locating, gpsError, onGps, onCity
 
   async function submit(event) {
     event.preventDefault()
+    if (text.trim() && text.trim() === resolved) {
+      setOpen(false)
+      onSearch?.()
+      return
+    }
     if (cep) {
       setCepBusy(true)
       setError('')
       try {
         const place = await lookupCep(text)
-        setText(`${place.label} (CEP ${place.cep})`)
+        const label = `${place.label} (CEP ${place.cep})`
+        setText(label)
+        setResolved(label)
+        setOpen(false)
         onCity(place)
         onSearch?.()
       } catch (err) {

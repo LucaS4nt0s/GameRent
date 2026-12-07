@@ -3,6 +3,8 @@ import { api } from '../api.js'
 import { useAuth } from '../auth.jsx'
 import GameImage from '../components/BoxCover.jsx'
 import PlacePicker from '../components/PlacePicker.jsx'
+import { findPlace, isCep, loadCities, lookupCep, norm } from '../utils/places.js'
+import { isOwner } from '../utils/ownership.js'
 import { brl, daysLeft, displayTitle, dueDate, shortDate, STATUS_LABEL } from '../utils/format.js'
 
 const POLL_MS = 5000
@@ -73,14 +75,14 @@ export default function Account({ section, notify, onChanged }) {
         ) : section === 'dados' ? (
           <Profile />
         ) : (
-          <MyRentals user={user} notify={notify} />
+          <MyRentals user={user} notify={notify} onChanged={onChanged} />
         )}
       </section>
     </main>
   )
 }
 
-function MyRentals({ user, notify }) {
+function MyRentals({ user, notify, onChanged }) {
   const [rentals, setRentals] = useState(null)
   const [tab, setTab] = useState('now')
   const [busy, setBusy] = useState('')
@@ -101,6 +103,7 @@ function MyRentals({ user, notify }) {
       await api.rental.returnRental(rental.rental_id)
       notify(`Devolução de ${displayTitle(rental.game_title)} registrada. Obrigado!`)
       await load()
+      onChanged?.() // atualiza o contador "Com você" do cabeçalho e o card na vitrine
     } catch (err) {
       notify(err.message, 'error')
     } finally {
@@ -190,6 +193,8 @@ function MyGames({ user, notify, onChanged }) {
   const [editing, setEditing] = useState(null) // null | 'new' | jogo em edição
   const [form, setForm] = useState(EMPTY_FORM)
   const [where, setWhere] = useState(null)
+  // Texto digitado no PlacePicker sem escolher uma sugestão (resolvido no submit)
+  const [placeText, setPlaceText] = useState('')
   const [locError, setLocError] = useState('')
   const [saving, setSaving] = useState(false)
   const [imgOk, setImgOk] = useState(true)
@@ -211,6 +216,7 @@ function MyGames({ user, notify, onChanged }) {
     setEditing('new')
     setForm(EMPTY_FORM)
     setWhere(null)
+    setPlaceText('')
     setLocError('')
     setImgOk(true)
   }
@@ -226,6 +232,7 @@ function MyGames({ user, notify, onChanged }) {
       max_radius_km: String(game.max_radius_km ?? 10),
     })
     setWhere(null)
+    setPlaceText('')
     setLocError('')
     setImgOk(true)
     setConfirming(null)
@@ -240,7 +247,28 @@ function MyGames({ user, notify, onChanged }) {
   async function submit(event) {
     event.preventDefault()
     const isNew = editing === 'new'
-    if (isNew && !where) {
+    // Cidade/CEP digitado sem clicar na sugestão: resolve aqui, para não salvar sem o local novo
+    let place = where
+    const typed = placeText.trim()
+    if (!place && typed) {
+      try {
+        if (isCep(typed)) {
+          const found = await lookupCep(typed)
+          place = { lat: found.lat, lon: found.lon, label: `${found.label} (CEP ${found.cep})` }
+        } else {
+          const city = findPlace(await loadCities(), typed)
+          if (!city || norm(city.name) !== norm(typed.split(/[,(-]/)[0])) {
+            throw new Error(`Não encontramos "${typed}". Escolha uma das sugestões da lista.`)
+          }
+          place = { lat: city.lat, lon: city.lon, label: city.label }
+        }
+        setWhere(place)
+      } catch (err) {
+        setLocError(err.message)
+        return
+      }
+    }
+    if (isNew && !place) {
       setLocError('Use o GPS ou escolha a cidade (ou CEP) onde o jogo fica, clicando em uma das sugestões.')
       return
     }
@@ -257,7 +285,9 @@ function MyGames({ user, notify, onChanged }) {
       image_url: form.image_url.trim() || (isNew ? undefined : null),
       max_radius_km: radius,
     }
-    if (where) Object.assign(payload, { latitude: where.lat, longitude: where.lon }, cityOf(where.label))
+    if (place) Object.assign(payload, { latitude: place.lat, longitude: place.lon }, cityOf(place.label))
+    // Trava otimista (#64): o servidor recusa com 409 se o anúncio mudou desde que foi aberto
+    if (!isNew && editing.version) payload.version = editing.version
     setSaving(true)
     try {
       if (isNew) {
@@ -270,6 +300,12 @@ function MyGames({ user, notify, onChanged }) {
       close()
       await refresh()
     } catch (err) {
+      if (!isNew && err.status === 409) {
+        notify('Esse anúncio mudou desde que você abriu (outra aba ou uma reserva). Abra de novo para ver os dados atuais.', 'error')
+        close()
+        await refresh()
+        return
+      }
       notify(notReady(err) ? 'O servidor ainda não aceita edição de anúncios. Tente de novo mais tarde.' : err.message, 'error')
     } finally {
       setSaving(false)
@@ -353,7 +389,8 @@ function MyGames({ user, notify, onChanged }) {
                 <span>Link da foto da caixa (opcional)</span>
                 <input
                   type="url"
-                  pattern="https?://.+"
+                  pattern="https://.+"
+                  title="Use um link https:// (ex.: https://site.com/foto.jpg)"
                   value={form.image_url}
                   onChange={(e) => {
                     setImgOk(true)
@@ -365,8 +402,10 @@ function MyGames({ user, notify, onChanged }) {
               <div className="field wide">
                 <span>Onde o jogo fica{isNew ? '' : ' (deixe em branco para manter)'}</span>
                 <PlacePicker
+                  key={isNew ? 'new' : editing.id}
                   value={where}
                   onChange={setWhere}
+                  onTextChange={setPlaceText}
                   error={locError}
                   onError={setLocError}
                   keepLabel={isNew ? '' : [editing.city, editing.uf].filter(Boolean).join(', ') || 'local já cadastrado'}
@@ -511,8 +550,11 @@ function ReceivedRentals({ user }) {
       const lists = await Promise.all(mine.map((g) => api.rental.listRentals({ gameId: g.id }).then((r) => r.items)))
       items = lists.flat()
     }
-    // Nunca mostra locação de jogo que não é do usuário, mesmo que o serviço devolva mais coisa
-    setRentals(items.filter((r) => ids.has(String(r.game_id))).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))))
+    // Nunca mostra locação de jogo que não é do usuário, mesmo que o serviço devolva mais coisa.
+    // Com owner_id gravado na locação (#65), o histórico continua mesmo depois de excluir o jogo;
+    // locações antigas, sem owner_id, caem no filtro pelos jogos atuais.
+    const mineRental = (r) => (r.owner_id ? isOwner(r, user) : ids.has(String(r.game_id)))
+    setRentals(items.filter(mineRental).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))))
   }
   usePolling(load, [user.id])
 
