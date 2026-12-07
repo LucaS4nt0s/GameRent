@@ -96,31 +96,47 @@ audiência = App client, `token_use = id` e expiração), e as regras ficam assi
 | `POST /games/{id}/release?force=true` | admin (grupo `admin` ou `X-Admin-Token`) |
 
 Admin = usuário no grupo `admin` do User Pool. O `docker-compose.aws.yml` liga `AUTH_PROVIDER=cognito` e
-**se recusa a subir** sem `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID`, `SERVICE_TOKEN`, `VITE_COGNITO_DOMAIN` e
-`VITE_COGNITO_REDIRECT_URI`.
+**se recusa a subir** sem `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID` e `SERVICE_TOKEN`.
 
-**Criando o User Pool (uma vez, no console da AWS, região sa-east-1):**
+**Login nativo no Jogaí (RF-13).** O site não redireciona para a Hosted UI da AWS: as telas de entrar, criar
+conta, confirmar e-mail (código de 6 números), esqueci minha senha e troca de senha temporária chamam direto a
+API pública do Cognito (`https://cognito-idp.sa-east-1.amazonaws.com/`, `Content-Type: application/x-amz-json-1.1`)
+com o App client público. Por isso não há domínio do Cognito nem URLs de callback para configurar.
 
-1. **Cognito → User pools → Create user pool.** Tipo *Traditional web application*, login por **e-mail**.
-   Atributos obrigatórios: `email` e `name`.
-2. **App client:** público, **sem client secret**, fluxo *Authorization code grant* com PKCE, escopos
-   `openid email profile`.
-   - *Allowed callback URLs* e *Allowed sign-out URLs*: o endereço do site, com a barra no final
-     (ex.: `http://<ip-publico>:8080/`). Fora de `localhost`, o Cognito só aceita `https`, então na EC2
-     use um domínio com HTTPS (por exemplo, um Application Load Balancer com certificado do ACM) ou rode o
-     login de demonstração apenas localmente.
-3. **Domain:** crie um domínio do Cognito (ex.: `jogai-gamerent`), que vira
-   `jogai-gamerent.auth.sa-east-1.amazoncognito.com`.
-4. **Groups → Create group** `admin` e adicione os usuários administradores.
-5. Anote o *User pool ID* e o *Client ID*.
+| Tela | Ação do Cognito |
+|---|---|
+| Entrar | `InitiateAuth` (`USER_PASSWORD_AUTH`) → `id_token`, `access_token`, `refresh_token`, `sub`, `cognito:groups` |
+| Criar conta | `SignUp` (nome, e-mail, senha com checagem visual dos requisitos) |
+| Confirmar e-mail | `ConfirmSignUp` e `ResendConfirmationCode` |
+| Esqueci minha senha | `ForgotPassword` e `ConfirmForgotPassword` |
+| Primeiro login de conta criada pelo admin | `RespondToAuthChallenge` (`NEW_PASSWORD_REQUIRED`) |
+| Renovação silenciosa | `InitiateAuth` (`REFRESH_TOKEN_AUTH`) 2 min antes do `id_token` vencer |
+| Sair | `GlobalSignOut` (revoga o `refresh_token`) |
+
+Se a API responder `401`, o front tenta `refreshSession()` uma vez e repete a chamada; se não der, encerra a
+sessão e manda para `#/entrar?next=<rota atual>`.
+
+**Criando o User Pool (uma vez, da sua máquina com AWS CLI de administrador):**
+
+```bash
+./infra/setup_cognito.sh
+ADMIN_EMAIL=voce@exemplo.com ./infra/setup_cognito.sh   # depois de criar a conta no site: vira admin
+```
+
+O script é idempotente e cria, em `sa-east-1`:
+
+- User Pool `jogai-gamerent` no plano **Lite** (10.000 usuários ativos/mês grátis), login por e-mail,
+  atributos obrigatórios `email` e `name`, senha com 8+ caracteres, maiúscula, minúscula e número;
+- confirmação **só por e-mail**, com o remetente padrão do Cognito (sem SES, sem SNS/SMS): custo R$ 0,00;
+- App client público `jogai-web`, **sem client secret**, com `ALLOW_USER_PASSWORD_AUTH`,
+  `ALLOW_REFRESH_TOKEN_AUTH` e `ALLOW_USER_SRP_AUTH` (`id_token` de 60 min, `refresh_token` de 30 dias);
+- grupo `admin`.
 
 **Subindo na EC2:**
 
 ```bash
 export COGNITO_USER_POOL_ID=sa-east-1_XXXXXXXXX
 export COGNITO_CLIENT_ID=xxxxxxxxxxxxxxxxxxxxxxxxxx
-export VITE_COGNITO_DOMAIN=jogai-gamerent.auth.sa-east-1.amazoncognito.com
-export VITE_COGNITO_REDIRECT_URI=https://<seu-dominio>/
 export SERVICE_TOKEN=$(openssl rand -hex 32)
 export ADMIN_TOKEN=$(openssl rand -hex 16)
 export CORS_ORIGINS=https://<seu-dominio>
@@ -143,7 +159,7 @@ pelas escritas condicionais no DynamoDB.
 
 ### 6. CloudFront na frente da EC2 (HTTPS)
 
-O Cognito só aceita callback `https` fora de `localhost`, e a EC2 serve HTTP. O CloudFront resolve isso:
+A EC2 serve HTTP. O CloudFront dá HTTPS ao site (senha e tokens do login nunca trafegam em texto puro):
 o navegador fala HTTPS com o CloudFront, e ele busca o site na EC2 por HTTP.
 
 **Origem (EC2):**
@@ -168,8 +184,8 @@ criou a regra (acesso direto pelo IP) e dá **504 para todo mundo pelo CloudFron
 Viewer protocol policy: *Redirect HTTP to HTTPS*. O nginx já manda `no-cache` no `index.html`, cache longo
 em `/assets/` (arquivos com hash) e `no-store` nas respostas da API.
 
-Depois de criar a distribuição, use `https://<id>.cloudfront.net/` em `VITE_COGNITO_REDIRECT_URI`,
-`CORS_ORIGINS` e nas *Allowed callback/sign-out URLs* do App client do Cognito.
+Depois de criar a distribuição, use `https://<id>.cloudfront.net` em `CORS_ORIGINS`. Com o login nativo
+(RF-13) o Cognito não precisa de URLs de callback.
 
 **504 Gateway Timeout:** o CloudFront não alcançou a EC2. Confira, nesta ordem: endereço da origem
 atualizado, protocolo HTTP only, porta igual à do `FRONTEND_PORT`, Security Group liberando o CloudFront e

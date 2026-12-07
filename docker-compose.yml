@@ -140,9 +140,8 @@ services:
       args:
         VITE_AUTH_PROVIDER: ${VITE_AUTH_PROVIDER:-local}
         VITE_ADMIN_EMAILS: ${VITE_ADMIN_EMAILS:-}
-        VITE_COGNITO_DOMAIN: ${VITE_COGNITO_DOMAIN:-}
+        VITE_COGNITO_REGION: ${AWS_REGION:-sa-east-1}
         VITE_COGNITO_CLIENT_ID: ${VITE_COGNITO_CLIENT_ID:-}
-        VITE_COGNITO_REDIRECT_URI: ${VITE_COGNITO_REDIRECT_URI:-}
     container_name: gamerent-frontend
     ports:
       # Na EC2 atrás do CloudFront use FRONTEND_PORT=80 (ver infra/README.md, "CloudFront")
