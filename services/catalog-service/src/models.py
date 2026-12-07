@@ -1,12 +1,23 @@
 from datetime import datetime, timezone
 from enum import Enum
-from typing import List, Literal, Optional
-from pydantic import BaseModel, Field
+from typing import Annotated, List, Literal, Optional
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 import naming
-from security_validators import SafeEmail, SafeHttpsImageUrl, SafeStr, SafeText
+from geo_utils import VALID_UFS, nearest_ibge_city
+from security_validators import SafeEmail, SafeHttpsImageUrl, SafeStr, SafeText, validate_safe_str
 
 ConsistencyMode = Literal["strong", "eventual"]
+
+
+def _validate_uf(value: str) -> str:
+    cleaned = validate_safe_str(value, allow_multiline=False).strip().upper()
+    if cleaned not in VALID_UFS:
+        raise ValueError("UF inválida: informe uma sigla brasileira de 2 letras.")
+    return cleaned
+
+
+SafeUF = Annotated[str, AfterValidator(_validate_uf)]
 
 
 class GameStatus(str, Enum):
@@ -24,6 +35,9 @@ class GameCreateRequest(BaseModel):
     owner_name: SafeStr = Field(..., min_length=1, max_length=100)
     latitude: float = Field(..., ge=-90.0, le=90.0)
     longitude: float = Field(..., ge=-180.0, le=180.0)
+    city: Optional[SafeStr] = Field(None, min_length=1, max_length=100, description="Município onde o jogo se encontra")
+    uf: Optional[SafeUF] = Field(None, description="Sigla da UF (2 letras)")
+    max_radius_km: float = Field(15.0, gt=0, le=200.0, description="Raio máximo de atendimento do locador em km")
     image_url: Optional[SafeHttpsImageUrl] = Field(
         None,
         description="Link público HTTPS da foto da caixa do jogo (opcional)",
@@ -59,8 +73,21 @@ class _GameBase(BaseModel):
     lamport_clock: int = 1
     current_rental_id: Optional[str] = None
     current_renter_name: Optional[str] = None
+    city: str = ""
+    uf: str = ""
+    max_radius_km: float = 15.0
     image_url: Optional[str] = None
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    @field_validator("city", "uf", mode="before")
+    @classmethod
+    def _none_str_to_empty(cls, v):
+        return "" if v is None else v
+
+    @field_validator("max_radius_km", mode="before")
+    @classmethod
+    def _none_radius_to_default(cls, v):
+        return 15.0 if v is None else v
 
     def model_post_init(self, __context) -> None:
         if not self.urn:
@@ -79,9 +106,38 @@ class Game(_GameBase):
     latitude: float
     longitude: float
 
+    def model_post_init(self, __context) -> None:
+        super().model_post_init(__context)
+        if not self.city or not self.uf:
+            nearest = nearest_ibge_city(self.latitude, self.longitude)
+            if not self.city:
+                self.city = nearest["name"]
+            if not self.uf:
+                self.uf = nearest["uf"]
+
 
 class GameNearbyResponse(GamePublicResponse):
     distance_km: float
+
+
+class CityLocationResponse(BaseModel):
+    ibge: int
+    name: str
+    uf: str
+    lat: float
+    lon: float
+
+
+class CepLocationResponse(BaseModel):
+    cep: str
+    city: str
+    uf: str
+    neighborhood: Optional[str] = None
+    street: Optional[str] = None
+    ibge: Optional[int] = None
+    lat: float
+    lon: float
+    provider: str
 
 
 class StatusUpdatePayload(BaseModel):

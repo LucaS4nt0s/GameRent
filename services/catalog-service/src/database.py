@@ -59,6 +59,9 @@ def build_seed_games() -> "dict[int, Game]":
             owner_name="Ana Paula",
             latitude=-23.5505,
             longitude=-46.6333,  # Região Central de SP
+            city="São Paulo",
+            uf="SP",
+            max_radius_km=15.0,
         ),
         2: Game(
             id=2,
@@ -71,6 +74,9 @@ def build_seed_games() -> "dict[int, Game]":
             owner_name="Carlos Eduardo",
             latitude=-23.5615,
             longitude=-46.6560,  # Av. Paulista
+            city="São Paulo",
+            uf="SP",
+            max_radius_km=15.0,
         ),
         3: Game(
             id=3,
@@ -83,6 +89,9 @@ def build_seed_games() -> "dict[int, Game]":
             owner_name="Ana Paula",
             latitude=-23.5505,
             longitude=-46.6333,
+            city="São Paulo",
+            uf="SP",
+            max_radius_km=15.0,
         ),
         4: Game(
             id=4,
@@ -95,6 +104,9 @@ def build_seed_games() -> "dict[int, Game]":
             owner_name="Mariana Souza",
             latitude=-23.5874,
             longitude=-46.6795,  # Itaim Bibi
+            city="São Paulo",
+            uf="SP",
+            max_radius_km=15.0,
         ),
         5: Game(
             id=5,
@@ -107,6 +119,9 @@ def build_seed_games() -> "dict[int, Game]":
             owner_name="Carlos Eduardo",
             latitude=-23.5615,
             longitude=-46.6560,
+            city="São Paulo",
+            uf="SP",
+            max_radius_km=15.0,
         ),
     }
 
@@ -130,7 +145,7 @@ def build_seed_games() -> "dict[int, Game]":
         games[_id] = Game(
             id=_id, title=_title, description=_desc, category=_cat, price_per_day=_price,
             status=GameStatus.AVAILABLE, owner_id=_owner_id, owner_name=_owner,
-            latitude=_lat, longitude=_lon,
+            latitude=_lat, longitude=_lon, city="Poços de Caldas", uf="MG", max_radius_km=15.0,
         )
     return games
 
@@ -174,7 +189,7 @@ def _scan_all(table, **kwargs) -> list[dict]:
 def _to_game_item(game: Game) -> dict:
     """Serializa um objeto ``Game`` para um item válido do DynamoDB (Decimal, status como string)."""
     item = {**game.model_dump(), "status": game.status.value}
-    for k in ("price_per_day", "latitude", "longitude"):
+    for k in ("price_per_day", "latitude", "longitude", "max_radius_km"):
         if k in item and item[k] is not None:
             item[k] = Decimal(str(item[k]))
     return {k: v for k, v in item.items() if v is not None}
