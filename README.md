@@ -1,37 +1,50 @@
-# GameRent — Plataforma Distribuída de Aluguel de Jogos de Tabuleiro
+# GameRent (Jogaí) — Plataforma Distribuída de Aluguel de Jogos de Tabuleiro
 
-Trabalho Prático da disciplina de **Sistemas Distribuídos**.
+Trabalho Prático da disciplina de **Sistemas Distribuídos** — Sistema completo em produção na **Amazon Web Services (AWS — `sa-east-1`)**, cobrindo os **8 blocos de requisitos técnicos** do edital.
 
 ## 👥 Integrantes do Grupo
-* **Luca Samuel** (Backend, Coordenação, Consistência & Dados)
-* **Kauan Simão** (Middleware, APIs, Comunicação & Integração)
-* **Maria Eduarda** (Infraestrutura, Nuvem AWS, Resiliência & Front-end)
+* **Luca Samuel** — Backend, Coordenação, Consistência, Dados & Integração
+* **Kauan Simão** — Middleware, APIs, Comunicação, Resiliência & Validação E2E
+* **Maria Eduarda** — Infraestrutura, Nuvem AWS, Segurança, Front-end & Documentação
 
 ---
 
-## 🎯 Entrega 2: Primeiros Módulos e Comunicação
+## 🧩 Mapeamento dos 8 Blocos de Sistemas Distribuídos
 
-O objetivo desta entrega é demonstrar a comunicação síncrona inter-serviços (**Service-to-Service communication**) entre dois nós distribuídos, além da implantação inicial na nuvem (**AWS**).
+| Bloco | Requisito Técnico | Implementação no GameRent (Jogaí) |
+| :--- | :--- | :--- |
+| **1. Arquitetura** | Estilo arquitetural + Middleware | Microsserviços (`catalog-service`, `rental-service`), Nginx Reverse Proxy/Load Balancer, Amazon CloudFront e Amazon SQS. |
+| **2. Processos e Virtualização** | Containers/Nuvem + Concorrência | AWS EC2 (`sa-east-1`), Docker Compose multi-réplica (`catalog-1`, `catalog-2`, `rental-1`), workers assíncronos e disputas concorrentes. |
+| **3. Comunicação** | RPC/REST + Mensageria | Comunicação síncrona REST/HTTP S2S (`X-Service-Token`) + mensageria assíncrona via Amazon SQS (`gamerent_catalog_requests`, `gamerent_rental_responses` e DLQ). |
+| **4. Coordenação** | Relógios lógicos + Exclusão mútua | Relógio lógico de **Lamport** propagado via `X-Lamport-Clock` + exclusão mútua via escrita condicional otimista (`ConditionExpression`) no DynamoDB. |
+| **5. Nomeação** | Esquema de nomes e serviços | URNs padronizadas (`urn:gamerent:game:...`, `urn:gamerent:rental:...`) + Service Discovery via Amazon Route 53 (`catalog.gamerent.internal`) / DNS interno do Docker. |
+| **6. Consistência e Replicação** | Replicação + Modelos de consistência | Amazon DynamoDB Multi-AZ + réplicas stateless do catálogo (`catalog-1` e `catalog-2`) + comparativo entre leitura forte (`ConsistentRead=True`) e eventual. |
+| **7. Tolerância a Falhas** | Detecção e recuperação automática | Failover automático no Nginx (`max_fails=2`, zero `502`), Circuit Breaker (`CLOSED/OPEN/HALF_OPEN`), Retry com Backoff+Jitter, SQS DLQ (`maxReceiveCount=3`) e CloudWatch Auto-Recover. |
+| **8. Segurança** | Criptografia + Autenticação/Autorização | HTTPS/TLS 1.2+ via CloudFront, login nativo Amazon Cognito (JWT RS256 JWKS + Refresh Token), `X-Service-Token`, AWS SSM Parameter Store (KMS), Rate Limiting (`429`), hardening e logs `[SECURITY_AUDIT]`. |
 
-### Arquitetura dos Serviços
+---
 
-1. **`catalog-service` (Porta 8001)**
-   - Gerencia o catálogo de jogos de tabuleiro e locadores.
-   - Implementa o cálculo em memória de distância linear relativa (protegendo as coordenadas reais dos locadores).
-   - Endpoints:
-     - `GET /health`: Verificação de saúde do nó.
-     - `GET /games`: Listagem completa do catálogo.
-     - `GET /games/{id}`: Consulta dados e disponibilidade do jogo.
-     - `GET /games/nearby?lat={lat}&lon={lon}&max_km={km}`: Busca por proximidade.
-     - `PATCH /games/{id}/status`: Atualização do status de disponibilidade.
+## 🏗️ Arquitetura Final na AWS
 
-2. **`rental-service` (Porta 8002)**
-   - Orquestra os pedidos de aluguel solicitados pelos locatários.
-   - Realiza chamada de rede síncrona (REST/RPC) para o `catalog-service` para verificar a existência e a disponibilidade do jogo antes de autorizar o aluguel.
-   - Endpoints:
-     - `GET /health`: Verificação de saúde do nó.
-     - `POST /rentals`: Inicia um aluguel (consulta o catálogo via HTTP).
-     - `GET /rentals/{id}`: Detalhes do aluguel.
+Todo o tráfego externo entra exclusivamente via **Amazon CloudFront (HTTPS)** para o **Nginx (porta 80)**. As portas internas dos microsserviços (`8001`, `8002`, `8003`) ficam restritas a `127.0.0.1` na EC2, sem exposição direta na internet.
+
+```text
+Cliente (SPA Jogaí)
+  └─▶ CloudFront (HTTPS / TLS 1.2+)
+        └─▶ Nginx Reverse Proxy (Failover + Rate Limit 429)
+              ├─▶ catalog-1 / catalog-2 (FastAPI :8001 / :8003) ──┐
+              └─▶ rental-service (FastAPI :8002, CB + Retry) ─────┼─▶ DynamoDB (Multi-AZ)
+                                                                  ├─▶ SQS + DLQ
+                                                                  ├─▶ Cognito (JWT RS256)
+                                                                  ├─▶ SSM Parameter Store (KMS)
+                                                                  └─▶ CloudWatch (Auto-Recover)
+```
+
+![Arquitetura Distribuída Final na AWS](docs/diagrams/entrega-final/arquitetura-final.png)
+
+### Fluxos de Comunicação, Resiliência e Autenticação
+
+![Fluxos de Comunicação — REST/S2S, SQS/DLQ e Cognito](docs/diagrams/entrega-final/fluxos-comunicacao.png)
 
 ---
 
@@ -39,62 +52,73 @@ O objetivo desta entrega é demonstrar a comunicação síncrona inter-serviços
 
 ### Pré-requisitos
 * Docker e Docker Compose instalados.
+* Python 3.11+ (para executar os scripts de teste automatizado).
 
-### Execução via Docker Compose
+### Subir a stack completa (DynamoDB Local + ElasticMQ/SQS + 2 Réplicas + Front-end)
 ```bash
-# Na raiz do projeto:
 docker compose up --build
 ```
 
-Os serviços estarão disponíveis em:
-* Catálogo — réplica 1: `http://localhost:8001` (Docs Swagger em `http://localhost:8001/docs`)
-* Catálogo — réplica 2: `http://localhost:8003`
-* Reservas: `http://localhost:8002` (Docs Swagger em `http://localhost:8002/docs`)
-* Front-end: `http://localhost:8080`
-* DynamoDB Local: `http://localhost:8000`
+Serviços locais (vinculados a `127.0.0.1`):
+* **Front-end (Jogaí) + Nginx Proxy:** `http://localhost:8080`
+* **Catálogo — réplica 1 (`catalog-1`):** `http://localhost:8001` (Swagger: `/docs`)
+* **Catálogo — réplica 2 (`catalog-2`):** `http://localhost:8003`
+* **Reservas (`rental-1`):** `http://localhost:8002` (Swagger: `/docs`)
+* **DynamoDB Local:** `http://localhost:8000`
+* **SQS Local (ElasticMQ):** `http://localhost:9324`
 
-As duas réplicas do catálogo compartilham a mesma tabela no DynamoDB Local. Detalhes da infraestrutura
-local e da IAM Role na AWS em [`infra/README.md`](infra/README.md).
-
-### Front-end (marca Jogaí)
-
-O site em `frontend/` (React + Vite) separa a visão do cliente da área técnica:
-
-* **Início** (`#/`): animação da caixa guiada pela rolagem, busca por GPS do aparelho ou por cidade
-  (tabela fixa em `frontend/src/data/cities.js`, convertida em lat/lon para `GET /games/nearby`) e catálogo.
-* **Minha conta** (`#/conta`, `#/conta/jogos`, `#/conta/dados`): locações do usuário, anúncio de jogos
-  (com link opcional de foto, campo `image_url` do catálogo) e dados da conta.
-* **Área do administrador** (`#/admin`): Laboratório de Sistemas Distribuídos (disputa concorrente,
-  service discovery, comparador forte × eventual e acervo com URN/Lamport/versão). Só aparece para admins.
-
-Login, escolhido por `VITE_AUTH_PROVIDER` no build do front:
+### Front-end (Jogaí) e Autenticação
+O front-end em `frontend/` (React + Vite) oferece:
+* **Início (`#/`):** busca por geolocalização (GPS) ou cidade e vitrine de jogos.
+* **Minha Conta (`#/conta`, `#/conta/jogos`, `#/conta/dados`):** gestão de locações, anúncios e perfil.
+* **Área Administrativa (`#/admin`):** Laboratório de Sistemas Distribuídos (disputa concorrente, service discovery, leitura forte × eventual e auditoria de URN/Lamport/versão).
 
 | Variável | Uso |
-|---|---|
-| `VITE_AUTH_PROVIDER` | `local` (padrão, login de demonstração no navegador) ou `cognito` |
-| `VITE_ADMIN_EMAILS` | e-mails tratados como admin no modo local (padrão `admin@jogai.test`) |
-| `VITE_COGNITO_REGION` | região do User Pool (padrão `sa-east-1`) |
-| `VITE_COGNITO_CLIENT_ID` | App client público (sem segredo) com `USER_PASSWORD_AUTH` e `REFRESH_TOKEN_AUTH` |
-
-No modo `cognito` o login é **nativo**: entrar, criar conta, confirmar o e-mail com o código de 6 números,
-esqueci minha senha e troca de senha temporária acontecem nas telas do Jogaí, chamando direto a API pública
-do Cognito (`InitiateAuth`, `SignUp`, `ConfirmSignUp`, `ForgotPassword`...). A sessão é renovada em
-silêncio com o `refresh_token` antes do `id_token` vencer, e um `401` da API tenta renovar uma vez antes de
-mandar a pessoa para `#/entrar?next=<rota atual>`. Admin é quem está no grupo `admin` do User Pool. O front
-envia o `id_token` no cabeçalho `Authorization`, e os serviços validam o token (`AUTH_PROVIDER=cognito`, ver
-[Segurança](infra/README.md#4-login-com-amazon-cognito-e-regras-de-acesso)).
-
-> ⚠️ O modo `local` não tem senha: qualquer pessoa entra com qualquer e-mail, inclusive o de admin.
-> Serve para desenvolvimento e para a demonstração local. Na EC2 use `cognito` (o `docker-compose.aws.yml`
-> já força isso).
-
-Para desenvolver só o front contra outra stack: `CATALOG_TARGET=http://localhost:8011 RENTAL_TARGET=http://localhost:8012 npm run dev`.
+| :--- | :--- |
+| `VITE_AUTH_PROVIDER` | `local` (padrão local sem senha) ou `cognito` (forçado em produção no `docker-compose.aws.yml`) |
+| `VITE_COGNITO_REGION` | Região do User Pool (`sa-east-1`) |
+| `VITE_COGNITO_CLIENT_ID` | App client público do Cognito (`USER_PASSWORD_AUTH` + `REFRESH_TOKEN_AUTH`) |
 
 ---
 
-## ☁️ Implantação na Nuvem (AWS)
+## ☁️ Deploy na AWS (Produção)
 
-* **Provedor:** Amazon Web Services (AWS)
-* **Serviço de Computação:** AWS EC2 (t3.micro / Ubuntu Server)
-* **Endereço Público:** `http://18.231.180.197:8001`, `http://18.231.180.197:8002` e o site em `http://18.231.180.197:8080` (atrás do CloudFront, veja `infra/README.md`, seção 6)
+A implantação na EC2 (`sa-east-1`) usa `docker-compose.yml` + `docker-compose.aws.yml` com credenciais via **IAM Role (Instance Profile)** e segredos carregados do **AWS SSM Parameter Store (SecureString/KMS)**:
 
+```bash
+# Na instância EC2, na raiz do repositório:
+bash infra/deploy.sh
+```
+
+O script `infra/deploy.sh` carrega os parâmetros do SSM (`infra/load_ssm_env.sh`), valida `CORS_ORIGINS` (recusando curinga `*`), garante `BACKEND_BIND_IP=127.0.0.1` e sobe a stack com `docker compose -f docker-compose.yml -f docker-compose.aws.yml up -d --build`.
+
+Consulte o passo a passo completo de provisionamento (IAM, Route 53, Cognito, SSM, CloudFront e CloudWatch) em [`infra/README.md`](infra/README.md).
+
+---
+
+## 🧪 Suíte de Testes Automatizados
+
+Com a stack em execução, execute os testes em `scripts/`:
+
+```bash
+# Suítes consolidadas de integração e resiliência
+python scripts/test_entrega3.py
+python scripts/test_entrega4.py
+
+# Testes específicos (comunicação, SQS, autenticação, concorrência e segurança)
+python scripts/test_communication.py
+python scripts/test_sqs_communication.py
+python scripts/test_auth.py
+```
+
+Todos os scripts de validação por issue (`scripts/test_issue_*.py`) também podem ser executados individualmente com `python scripts/test_issue_<N>.py`.
+
+---
+
+## 📚 Documentação e Links Úteis
+
+* **Diagrama de Arquitetura Final:** [`docs/diagrams/entrega-final/arquitetura-final.png`](docs/diagrams/entrega-final/arquitetura-final.png)
+* **Diagrama de Fluxos de Comunicação:** [`docs/diagrams/entrega-final/fluxos-comunicacao.png`](docs/diagrams/entrega-final/fluxos-comunicacao.png)
+* **Guia de Infraestrutura & Segurança AWS:** [`infra/README.md`](infra/README.md)
+* **Service Discovery (Route 53):** [`infra/SERVICE_DISCOVERY.md`](infra/SERVICE_DISCOVERY.md)
+* **Relatório Técnico Final (PDF):** [`docs/relatorio-final.pdf`](docs/relatorio-final.pdf)
