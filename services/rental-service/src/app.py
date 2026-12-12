@@ -10,12 +10,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from models import (
+    CheckoutRequest,
     DiscoveryResponse,
     DNSResolutionInfo,
     DynamoDBStatusInfo,
+    PaymentMethod,
     RentalCreateRequest,
     RentalResponse,
     RentalStatus,
+    ReviewCreateRequest,
+    ReviewResponse,
+    SagaResponse,
+    SagaStep,
 )
 from database import repository
 from catalog_client import (
@@ -123,8 +129,9 @@ def _get_dynamodb_status() -> DynamoDBStatusInfo:
 # Inicializa o cliente de comunicação com o Catalog-Service
 catalog_client = CatalogClient()
 
-# Base em memória para reservas
+# Base em memória para reservas e sagas (cache/fallback; fonte da verdade é o DynamoDB)
 RENTALS_DB: Dict[str, dict] = {}
+SAGAS_DB: Dict[str, dict] = {}
 
 
 def _get_ddb_table():
@@ -137,18 +144,78 @@ def _get_ddb_table():
 
 
 def _save_rental(record: dict) -> RentalResponse:
+    """Persiste no DynamoDB ANTES de atualizar o cache RENTALS_DB."""
     rental_id = record["rental_id"]
-    RENTALS_DB[rental_id] = record
+    record_copy = dict(record)
     if repository.connected:
         try:
-            repository.put_rental(record)
+            repository.put_rental(record_copy)
         except Exception as exc:
             logger.error(f"Falha ao persistir locação {rental_id} no DynamoDB: {exc}")
             if os.getenv("USE_DYNAMODB", "").lower() in ("1", "true", "yes") or repository.enabled:
                 raise
     elif os.getenv("USE_DYNAMODB", "").lower() in ("1", "true", "yes"):
         raise RuntimeError("DynamoDB obrigatório mas desconectado")
-    return RentalResponse(**record)
+    RENTALS_DB[rental_id] = record_copy
+    return RentalResponse(**record_copy)
+
+
+def _get_rental_by_id(rental_id: str) -> Optional[dict]:
+    """Consulta o DynamoDB como fonte da verdade primeiro; cai no cache local se desconectado."""
+    if repository.connected:
+        try:
+            item = repository.get_rental(rental_id)
+            if item:
+                RENTALS_DB[rental_id] = item
+                return dict(item)
+            RENTALS_DB.pop(rental_id, None)
+            return None
+        except Exception as exc:
+            logger.warning(f"Falha ao buscar locação {rental_id} no DynamoDB, usando cache: {exc}")
+    cached = RENTALS_DB.get(rental_id)
+    return dict(cached) if cached else None
+
+
+def _save_saga(record: dict) -> dict:
+    saga_id = record["saga_id"]
+    record_copy = dict(record)
+    if repository.sagas_table is not None:
+        try:
+            repository.put_saga(record_copy)
+        except Exception as exc:
+            logger.error(f"Falha ao persistir Saga {saga_id} no DynamoDB: {exc}")
+    SAGAS_DB[saga_id] = record_copy
+    return record_copy
+
+
+def _get_saga_by_id(saga_id: str) -> Optional[dict]:
+    if repository.sagas_table is not None:
+        try:
+            item = repository.get_saga(saga_id)
+            if item:
+                SAGAS_DB[saga_id] = item
+                return dict(item)
+            SAGAS_DB.pop(saga_id, None)
+            return None
+        except Exception as exc:
+            logger.warning(f"Falha ao buscar Saga {saga_id} no DynamoDB, usando cache: {exc}")
+    cached = SAGAS_DB.get(saga_id)
+    return dict(cached) if cached else None
+
+
+def _find_saga_by_idempotency_key(idempotency_key: str, renter_email: str) -> Optional[dict]:
+    if repository.sagas_table is not None:
+        try:
+            item = repository.find_saga_by_idempotency_key(idempotency_key, renter_email)
+            if item:
+                SAGAS_DB[item["saga_id"]] = item
+                return dict(item)
+        except Exception as exc:
+            logger.warning(f"Falha ao consultar idempotency_key no DynamoDB, usando cache: {exc}")
+    for s in SAGAS_DB.values():
+        if s.get("idempotency_key") == idempotency_key and (s.get("renter_email") or "").lower() == renter_email.lower():
+            return dict(s)
+    return None
 
 
 def _find_rentals(
@@ -192,12 +259,18 @@ def health_check(
     clock = tick_lamport(x_lamport_clock)
     if response:
         response.headers["X-Lamport-Clock"] = str(clock)
+    total_rentals = len(RENTALS_DB)
+    if repository.connected:
+        try:
+            total_rentals = repository.count_rentals()
+        except Exception as exc:
+            logger.warning(f"Falha ao contar locações no DynamoDB para /health: {exc}")
     return {
         "status": "HEALTHY",
         "service": "rental-service",
         "node_urn": NODE_URN,
         "instance_id": INSTANCE_ID,
-        "total_rentals": len(RENTALS_DB),
+        "total_rentals": total_rentals,
         "target_catalog_url": catalog_client.base_url,
         "catalog_target_urls": catalog_client.target_urls,
         "circuit_breaker": catalog_client.circuit_breaker.snapshot(),
@@ -387,6 +460,17 @@ async def create_rental(
     return resp_obj
 
 
+def _resolve_actor(
+    authorization: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> tuple[Optional[auth.User], bool]:
+    """Aceita X-Admin-Token mesmo sem JWT (Cognito); caso contrário exige usuário autenticado."""
+    if auth.verify_admin_token(x_admin_token):
+        return auth.optional_user(authorization=authorization), True
+    user = auth.require_user(authorization=authorization)
+    return user, bool(user and user.is_admin)
+
+
 @app.get("/rentals", response_model=List[RentalResponse], tags=["Locações"])
 def list_rentals(
     response: Response,
@@ -396,13 +480,12 @@ def list_rentals(
     game_id: Optional[int] = Query(None, gt=0, description="FB-02: Filtra histórico de locações pelo ID do jogo (Visão do Locador)"),
     status: Optional[RentalStatus] = Query(None, description="Filtra por status da locação (CONFIRMED, COMPLETED, CANCELLED)"),
     x_lamport_clock: Optional[int] = Header(default=None),
-    x_admin_token: Optional[str] = Header(default=None),
-    user: Optional[auth.User] = Depends(auth.require_user),
+    actor: tuple[Optional[auth.User], bool] = Depends(_resolve_actor),
 ):
     """
     FB-02 / FB-04: Consulta reservas com isolamento por papel (locatário vs locador).
     """
-    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
+    user, is_admin = actor
     clock = tick_lamport(x_lamport_clock)
     response.headers["X-Lamport-Clock"] = str(clock)
 
@@ -439,26 +522,38 @@ def _ensure_rental_access(
     rental: dict,
     user: Optional[auth.User],
     *,
-    for_return: bool = False,
+    is_admin: bool = False,
+    mode: Literal["read", "return", "cancel", "review"] = "read",
     clock: Optional[int] = None,
 ) -> None:
-    """Valida acesso à locação:
-    - GET: locatário, locador dono do jogo ou admin (terceiros recebem 404).
-    - return: apenas locatário ou admin (locador recebe 403; terceiros recebem 404).
+    """Valida acesso à locação conforme o papel do chamador:
+    - read / return: locatário, locador dono do jogo ou admin (terceiros recebem 404).
+    - cancel: locatário ou admin (locador recebe 403; terceiros recebem 404).
+    - review: exclusivamente o locatário (não-locatário recebe 403).
     """
-    if user is None or user.is_admin:
+    if user is None:
         return
     headers = {"X-Lamport-Clock": str(clock)} if clock is not None else None
     is_renter = bool(user.email) and (rental.get("renter_email") or "").lower() == user.email
+    if mode == "review":
+        if is_renter:
+            return
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Apenas o locatário pode avaliar esta locação.",
+            headers=headers,
+        )
+    if is_admin or user.is_admin:
+        return
     if is_renter:
         return
     is_game_owner = bool(user.sub) and (rental.get("owner_id") or "") == user.sub
     if is_game_owner:
-        if not for_return:
+        if mode in ("read", "return"):
             return
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Apenas o locatário (ou um administrador) pode encerrar a locação.",
+            detail="Apenas o locatário (ou um administrador) pode cancelar a locação.",
             headers=headers,
         )
     raise HTTPException(
@@ -468,29 +563,366 @@ def _ensure_rental_access(
     )
 
 
+def _hydrate_saga_response(saga: dict, *, idempotent_replay: bool = False) -> SagaResponse:
+    rentals = []
+    for rid in saga.get("rental_ids") or []:
+        rec = _get_rental_by_id(rid)
+        if rec:
+            rentals.append(RentalResponse(**rec))
+    return SagaResponse(
+        **{
+            **saga,
+            "rentals": rentals,
+            "idempotent_replay": idempotent_replay,
+        }
+    )
+
+
+def _saga_failure_response(saga: dict, clock: int, *, idempotent_replay: bool = False) -> JSONResponse:
+    err_status = int(saga.get("failure_status") or status.HTTP_409_CONFLICT)
+    content = {
+        "detail": saga.get("failure_detail") or "Falha no checkout; reservas compensadas.",
+        "saga_id": saga["saga_id"],
+        "status": saga["status"],
+        "failed_game_id": saga.get("failed_game_id"),
+        "steps": saga.get("steps") or [],
+        "lamport_clock": saga.get("lamport_clock", clock),
+        "idempotent_replay": idempotent_replay,
+    }
+    return JSONResponse(
+        status_code=err_status,
+        content=content,
+        headers={"X-Lamport-Clock": str(clock)},
+    )
+
+
+@app.post("/rentals/checkout", response_model=SagaResponse, status_code=status.HTTP_201_CREATED, tags=["Saga / Carrinho"])
+async def checkout_cart_saga(
+    payload: CheckoutRequest,
+    response: Response,
+    x_lamport_clock: Optional[int] = Header(default=None),
+    actor: tuple[Optional[auth.User], bool] = Depends(_resolve_actor),
+):
+    """
+    Saga Orquestrada de Carrinho Distribuído + Pagamento Simulado:
+    1. Idempotência por idempotency_key + usuário.
+    2. Ordenação determinística por game_id crescente (prevenção de deadlock/livelock).
+    3. Propagação do Relógio Lógico de Lamport em cada passo.
+    4. Reservas atômicas sequenciais no catalog-service.
+    5. Pagamento simulado (com suporte a simulate_payment_failure para admin/lab).
+    6. Compensação automática em ordem reversa (release_game) em qualquer falha.
+    """
+    user, is_admin = actor
+    incoming_clock = x_lamport_clock if x_lamport_clock is not None else payload.lamport_clock
+    clock = tick_lamport(incoming_clock)
+
+    if payload.simulate_payment_failure and not is_admin and (PRODUCTION_AWS or auth.AUTH_PROVIDER == "cognito"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="simulate_payment_failure é restrito a administradores.",
+            headers={"X-Lamport-Clock": str(clock)},
+        )
+
+    if user is not None and not is_admin:
+        renter_email = user.email
+        renter_name = payload.renter_name or user.name
+        renter_id = user.sub
+    else:
+        renter_email = (payload.renter_email or (user.email if user else "locatario@gamerent.local")).lower()
+        renter_name = payload.renter_name or (user.name if user else "Locatário")
+        renter_id = None
+
+    # 1. Idempotência
+    if payload.idempotency_key:
+        existing = _find_saga_by_idempotency_key(payload.idempotency_key, renter_email)
+        if existing is not None:
+            response.headers["X-Lamport-Clock"] = str(clock)
+            if existing.get("status") == "COMPLETED":
+                return _hydrate_saga_response(existing, idempotent_replay=True)
+            return _saga_failure_response(existing, clock, idempotent_replay=True)
+
+    saga_id = str(uuid.uuid4())
+    created_at = datetime.now(timezone.utc).isoformat()
+    steps: List[dict] = []
+
+    def _record_step(
+        action: str,
+        step_status: str,
+        *,
+        game_id: Optional[int] = None,
+        rental_id: Optional[str] = None,
+        detail: Optional[str] = None,
+        clk: int,
+    ) -> None:
+        steps.append(
+            {
+                "step": len(steps) + 1,
+                "game_id": game_id,
+                "rental_id": rental_id,
+                "action": action,
+                "status": step_status,
+                "detail": detail,
+                "lamport_clock": clk,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
+    # 2. Ordenação determinística por game_id crescente (evita deadlock em concorrência cruzada [A,B] vs [B,A])
+    sorted_items = sorted(payload.items, key=lambda it: it.game_id)
+    reserved: List[dict] = []
+    failed_game_id: Optional[int] = None
+    failure_status: Optional[int] = None
+    failure_detail: Optional[str] = None
+
+    # 3. Fase de Reservas
+    for item in sorted_items:
+        rental_id = str(uuid.uuid4())
+        clock = tick_lamport()
+        try:
+            game_data = await catalog_client.reserve_game(
+                game_id=item.game_id,
+                rental_id=rental_id,
+                renter_name=renter_name,
+                renter_email=renter_email,
+                lamport_clock=clock,
+                renter_id=renter_id,
+            )
+            clock = tick_lamport(game_data.get("lamport_clock"))
+            reserved.append({"item": item, "rental_id": rental_id, "game_data": game_data, "clock": clock})
+            _record_step(
+                "RESERVE",
+                "SUCCEEDED",
+                game_id=item.game_id,
+                rental_id=rental_id,
+                detail=f"Jogo '{game_data.get('title', item.game_id)}' reservado.",
+                clk=clock,
+            )
+        except SelfRentalError as exc:
+            if getattr(exc, "lamport_clock", None) is not None:
+                clock = tick_lamport(exc.lamport_clock)
+            failed_game_id, failure_status, failure_detail = item.game_id, status.HTTP_403_FORBIDDEN, str(exc)
+            _record_step("RESERVE", "FAILED", game_id=item.game_id, rental_id=rental_id, detail=str(exc), clk=clock)
+            break
+        except GameConflictError as exc:
+            if getattr(exc, "lamport_clock", None) is not None:
+                clock = tick_lamport(exc.lamport_clock)
+            failed_game_id, failure_status, failure_detail = item.game_id, status.HTTP_409_CONFLICT, str(exc)
+            _record_step("RESERVE", "FAILED", game_id=item.game_id, rental_id=rental_id, detail=str(exc), clk=clock)
+            break
+        except GameNotFoundError as exc:
+            failed_game_id, failure_status, failure_detail = item.game_id, status.HTTP_404_NOT_FOUND, str(exc)
+            _record_step("RESERVE", "FAILED", game_id=item.game_id, rental_id=rental_id, detail=str(exc), clk=clock)
+            break
+        except CatalogCommunicationError as exc:
+            safe_detail = (
+                str(exc)
+                if isinstance(exc.__cause__, CircuitBreakerOpenError)
+                else "Serviço de catálogo temporariamente indisponível."
+            )
+            failed_game_id, failure_status, failure_detail = item.game_id, status.HTTP_503_SERVICE_UNAVAILABLE, safe_detail
+            _record_step("RESERVE", "FAILED", game_id=item.game_id, rental_id=rental_id, detail=safe_detail, clk=clock)
+            break
+
+    # 4. Fase de Pagamento Simulado
+    total_price = round(
+        sum(float(r["game_data"].get("price_per_day", 0.0)) * r["item"].rental_days for r in reserved),
+        2,
+    )
+    if failure_status is None:
+        clock = tick_lamport()
+        if payload.simulate_payment_failure:
+            failure_status = status.HTTP_402_PAYMENT_REQUIRED
+            failure_detail = f"Pagamento simulado ({payload.payment_method.value}) recusado; reservas compensadas automaticamente."
+            _record_step("PAYMENT", "FAILED", detail=failure_detail, clk=clock)
+        else:
+            _record_step(
+                "PAYMENT",
+                "SUCCEEDED",
+                detail=f"Pagamento simulado aprovado via {payload.payment_method.value} (R$ {total_price:.2f}).",
+                clk=clock,
+            )
+
+    async def _compensate_all() -> str:
+        nonlocal clock
+        comp_failed = False
+        for entry in reversed(reserved):
+            clock = tick_lamport()
+            gid = entry["item"].game_id
+            rid = entry["rental_id"]
+            try:
+                rel_data = await catalog_client.release_game(game_id=gid, rental_id=rid, lamport_clock=clock)
+                clock = tick_lamport(rel_data.get("lamport_clock"))
+                _record_step(
+                    "COMPENSATE",
+                    "COMPENSATED",
+                    game_id=gid,
+                    rental_id=rid,
+                    detail=f"Reserva do jogo {gid} revertida para AVAILABLE.",
+                    clk=clock,
+                )
+            except Exception as comp_exc:
+                comp_failed = True
+                logger.critical(f"[SAGA={saga_id}] Falha na compensação do jogo {gid} (Rental={rid}): {comp_exc}")
+                _record_step(
+                    "COMPENSATE",
+                    "COMPENSATION_FAILED",
+                    game_id=gid,
+                    rental_id=rid,
+                    detail=f"Falha ao compensar jogo {gid}: {comp_exc}",
+                    clk=clock,
+                )
+        return "FAILED_COMPENSATION" if comp_failed else "COMPENSATED"
+
+    # 5. Compensação em caso de falha na reserva ou pagamento
+    if failure_status is not None:
+        saga_status = await _compensate_all()
+        saga_record = _save_saga(
+            {
+                "saga_id": saga_id,
+                "status": saga_status,
+                "renter_email": renter_email,
+                "renter_name": renter_name,
+                "payment_method": payload.payment_method.value,
+                "idempotency_key": payload.idempotency_key,
+                "total_price": 0.0,
+                "rental_ids": [],
+                "failed_game_id": failed_game_id,
+                "failure_status": failure_status,
+                "failure_detail": failure_detail,
+                "steps": steps,
+                "lamport_clock": clock,
+                "created_at": created_at,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        logger.warning(f"[SAGA={saga_id}] Rollback concluído (status={saga_status}, http={failure_status}, failed_game={failed_game_id})")
+        return _saga_failure_response(saga_record, clock)
+
+    # 6. Persistência das locações confirmadas (em caso de erro de DB, compensa tudo)
+    created_rentals: List[RentalResponse] = []
+    try:
+        for entry in reserved:
+            item = entry["item"]
+            rid = entry["rental_id"]
+            gdata = entry["game_data"]
+            daily_rate = float(gdata.get("price_per_day", 0.0))
+            item_total = round(daily_rate * item.rental_days, 2)
+            rental_rec = {
+                "rental_id": rid,
+                "urn": f"urn:gamerent:rental:{rid}",
+                "game_id": item.game_id,
+                "game_urn": gdata.get("urn") or f"urn:gamerent:game:sa-east-1:{item.game_id}",
+                "game_title": gdata.get("title", ""),
+                "owner_id": gdata.get("owner_id") or "",
+                "owner_name": gdata.get("owner_name") or "",
+                "renter_name": renter_name,
+                "renter_email": renter_email,
+                "rental_days": item.rental_days,
+                "daily_rate": daily_rate,
+                "total_price": item_total,
+                "status": RentalStatus.CONFIRMED,
+                "lamport_clock": clock,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "returned_at": None,
+                "cancelled_at": None,
+                "saga_id": saga_id,
+                "payment_method": payload.payment_method.value,
+                "reviewed": False,
+            }
+            created_rentals.append(_save_rental(rental_rec))
+    except Exception as exc:
+        logger.error(f"[SAGA={saga_id}] Erro ao persistir locações da Saga: {exc}. Executando compensação.")
+        saga_status = await _compensate_all()
+        saga_record = _save_saga(
+            {
+                "saga_id": saga_id,
+                "status": saga_status,
+                "renter_email": renter_email,
+                "renter_name": renter_name,
+                "payment_method": payload.payment_method.value,
+                "idempotency_key": payload.idempotency_key,
+                "total_price": 0.0,
+                "rental_ids": [],
+                "failed_game_id": None,
+                "failure_status": status.HTTP_500_INTERNAL_SERVER_ERROR,
+                "failure_detail": "Erro interno ao persistir locações da Saga; reservas compensadas.",
+                "steps": steps,
+                "lamport_clock": clock,
+                "created_at": created_at,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        return _saga_failure_response(saga_record, clock)
+
+    clock = tick_lamport()
+    saga_record = _save_saga(
+        {
+            "saga_id": saga_id,
+            "status": "COMPLETED",
+            "renter_email": renter_email,
+            "renter_name": renter_name,
+            "payment_method": payload.payment_method.value,
+            "idempotency_key": payload.idempotency_key,
+            "total_price": total_price,
+            "rental_ids": [r.rental_id for r in created_rentals],
+            "failed_game_id": None,
+            "failure_status": None,
+            "failure_detail": None,
+            "steps": steps,
+            "lamport_clock": clock,
+            "created_at": created_at,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    response.headers["X-Lamport-Clock"] = str(clock)
+    logger.info(f"[SAGA={saga_id}] [LAMPORT={clock}] Checkout concluído com {len(created_rentals)} locação(ões), total=R$ {total_price:.2f}")
+    return SagaResponse(**{**saga_record, "rentals": created_rentals})
+
+
+@app.get("/rentals/sagas/{saga_id}", response_model=SagaResponse, tags=["Saga / Carrinho"])
+def get_saga(
+    response: Response,
+    saga_id: SafeStr = Path(..., min_length=1, max_length=128),
+    x_lamport_clock: Optional[int] = Header(default=None),
+    actor: tuple[Optional[auth.User], bool] = Depends(_resolve_actor),
+):
+    """Consulta o estado e a linha do tempo completa de uma Saga (dono da saga ou admin)."""
+    user, is_admin = actor
+    clock = tick_lamport(x_lamport_clock)
+    response.headers["X-Lamport-Clock"] = str(clock)
+
+    saga = _get_saga_by_id(saga_id)
+    if saga is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Saga {saga_id} não encontrada.",
+            headers={"X-Lamport-Clock": str(clock)},
+        )
+    if user is not None and not is_admin:
+        if (saga.get("renter_email") or "").lower() != user.email:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Saga {saga_id} não encontrada.",
+                headers={"X-Lamport-Clock": str(clock)},
+            )
+    return _hydrate_saga_response(saga)
+
+
 @app.get("/rentals/{rental_id}", response_model=RentalResponse, tags=["Locações"])
 def get_rental(
     rental_id: SafeStr = Path(..., min_length=1, max_length=128),
-    user: Optional[auth.User] = Depends(auth.require_user),
+    actor: tuple[Optional[auth.User], bool] = Depends(_resolve_actor),
 ):
-    """Consulta detalhes de uma locação específica."""
-    if rental_id not in RENTALS_DB:
-        if repository.connected:
-            try:
-                item = repository.get_rental(rental_id)
-                if item:
-                    RENTALS_DB[rental_id] = item
-            except Exception as exc:
-                logger.warning(f"Falha ao buscar locação {rental_id} no DynamoDB: {exc}")
-
-    if rental_id not in RENTALS_DB:
+    """Consulta detalhes de uma locação específica (DynamoDB como fonte da verdade)."""
+    user, is_admin = actor
+    rental = _get_rental_by_id(rental_id)
+    if rental is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Locação com ID {rental_id} não encontrada."
         )
-    rental = RENTALS_DB[rental_id]
-    _ensure_rental_access(rental, user, for_return=False)
-    if user is not None and not user.is_admin:
+    _ensure_rental_access(rental, user, is_admin=is_admin, mode="read")
+    if user is not None and not is_admin:
         is_renter = bool(user.email) and (rental.get("renter_email") or "").lower() == user.email
         if not is_renter:
             return RentalResponse(**{**rental, "renter_email": ""})
@@ -502,34 +934,33 @@ async def return_rental(
     response: Response,
     rental_id: SafeStr = Path(..., min_length=1, max_length=128),
     x_lamport_clock: Optional[int] = Header(default=None),
-    user: Optional[auth.User] = Depends(auth.require_user),
+    actor: tuple[Optional[auth.User], bool] = Depends(_resolve_actor),
 ):
     """
     FB-01 / FB-03: Finaliza a locação e comunica o catalog-service via /release para liberar o exemplar.
+    Permitido para locatário, locador (owner_id) e admin (JWT ou X-Admin-Token).
     Idempotente: se já estiver COMPLETED, retorna o estado final sem duplicar chamadas de liberação.
     """
+    user, is_admin = actor
     clock = tick_lamport(x_lamport_clock)
 
-    if rental_id not in RENTALS_DB:
-        if repository.connected:
-            try:
-                item = repository.get_rental(rental_id)
-                if item:
-                    RENTALS_DB[rental_id] = item
-            except Exception as exc:
-                logger.warning(f"Falha ao recuperar locação {rental_id} no DynamoDB: {exc}")
-
-    if rental_id not in RENTALS_DB:
+    rental = _get_rental_by_id(rental_id)
+    if rental is None:
         response.headers["X-Lamport-Clock"] = str(clock)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Locação com ID {rental_id} não encontrada.")
 
-    rental = RENTALS_DB[rental_id]
-    _ensure_rental_access(rental, user, for_return=True, clock=clock)
+    _ensure_rental_access(rental, user, is_admin=is_admin, mode="return", clock=clock)
     current_status = rental.get("status")
     if current_status == RentalStatus.COMPLETED or current_status == "COMPLETED":
         response.headers["X-Lamport-Clock"] = str(clock)
         logger.info(f"[LAMPORT={clock}] Locação {rental_id} já finalizada anteriormente (retorno idempotente).")
         return RentalResponse(**rental)
+    if current_status == RentalStatus.CANCELLED or current_status == "CANCELLED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Não é possível devolver uma locação já cancelada.",
+            headers={"X-Lamport-Clock": str(clock)},
+        )
 
     # Libera jogo atomicamente no catálogo remoto
     try:
@@ -567,14 +998,158 @@ async def return_rental(
             headers={"X-Lamport-Clock": str(clock)}
         )
 
-    rental["status"] = RentalStatus.COMPLETED
-    rental["returned_at"] = datetime.now(timezone.utc).isoformat()
-    rental["lamport_clock"] = clock
+    updated_rental = {
+        **rental,
+        "status": RentalStatus.COMPLETED,
+        "returned_at": datetime.now(timezone.utc).isoformat(),
+        "lamport_clock": clock,
+    }
     response.headers["X-Lamport-Clock"] = str(clock)
 
-    resp_obj = _save_rental(rental)
+    resp_obj = _save_rental(updated_rental)
     logger.info(f"[LAMPORT={clock}] Locação {rental_id} finalizada com sucesso. Jogo {rental['game_id']} liberado no catálogo.")
+    if user is not None and not is_admin:
+        is_renter = bool(user.email) and (updated_rental.get("renter_email") or "").lower() == user.email
+        if not is_renter:
+            return RentalResponse(**{**updated_rental, "renter_email": ""})
     return resp_obj
+
+
+@app.post("/rentals/{rental_id}/cancel", response_model=RentalResponse, tags=["Locações"])
+async def cancel_rental(
+    response: Response,
+    rental_id: SafeStr = Path(..., min_length=1, max_length=128),
+    x_lamport_clock: Optional[int] = Header(default=None),
+    actor: tuple[Optional[auth.User], bool] = Depends(_resolve_actor),
+):
+    """
+    Cancela uma locação CONFIRMED, liberando o jogo no catalog-service.
+    Permitido para locatário ou admin (JWT ou X-Admin-Token).
+    Idempotente em CANCELLED (200); bloqueado em COMPLETED (409).
+    """
+    user, is_admin = actor
+    clock = tick_lamport(x_lamport_clock)
+
+    rental = _get_rental_by_id(rental_id)
+    if rental is None:
+        response.headers["X-Lamport-Clock"] = str(clock)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Locação com ID {rental_id} não encontrada.")
+
+    _ensure_rental_access(rental, user, is_admin=is_admin, mode="cancel", clock=clock)
+    current_status = rental.get("status")
+    if current_status == RentalStatus.CANCELLED or current_status == "CANCELLED":
+        response.headers["X-Lamport-Clock"] = str(clock)
+        return RentalResponse(**rental)
+    if current_status == RentalStatus.COMPLETED or current_status == "COMPLETED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Não é possível cancelar uma locação já devolvida (COMPLETED).",
+            headers={"X-Lamport-Clock": str(clock)},
+        )
+
+    try:
+        release_data = await catalog_client.release_game(
+            game_id=rental["game_id"],
+            rental_id=rental_id,
+            lamport_clock=clock,
+        )
+        clock = tick_lamport(release_data.get("lamport_clock"))
+    except GameConflictError as exc:
+        if getattr(exc, "lamport_clock", None) is not None:
+            clock = tick_lamport(exc.lamport_clock)
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc), headers={"X-Lamport-Clock": str(clock)})
+    except GameNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc), headers={"X-Lamport-Clock": str(clock)})
+    except Exception as exc:
+        logger.error(f"Erro ao liberar jogo {rental['game_id']} no cancelamento: {exc}")
+        safe_detail = (
+            str(exc)
+            if isinstance(getattr(exc, "__cause__", None), CircuitBreakerOpenError)
+            else "Serviço de catálogo temporariamente indisponível."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=safe_detail,
+            headers={"X-Lamport-Clock": str(clock)},
+        )
+
+    updated_rental = {
+        **rental,
+        "status": RentalStatus.CANCELLED,
+        "cancelled_at": datetime.now(timezone.utc).isoformat(),
+        "lamport_clock": clock,
+    }
+    response.headers["X-Lamport-Clock"] = str(clock)
+    resp_obj = _save_rental(updated_rental)
+    logger.info(f"[LAMPORT={clock}] Locação {rental_id} cancelada com sucesso. Jogo {rental['game_id']} liberado.")
+    return resp_obj
+
+
+@app.post("/rentals/{rental_id}/review", response_model=ReviewResponse, status_code=status.HTTP_201_CREATED, tags=["Avaliações"])
+async def review_rental(
+    payload: ReviewCreateRequest,
+    response: Response,
+    rental_id: SafeStr = Path(..., min_length=1, max_length=128),
+    x_lamport_clock: Optional[int] = Header(default=None),
+    user: Optional[auth.User] = Depends(auth.require_user),
+):
+    """
+    Registra avaliação (1–5 estrelas) de uma locação COMPLETED (exclusivo do locatário, 1x por locação).
+    Encaminha S2S ao catalog-service para persistir em gamerent_reviews e recalcular average_rating/reviews_count.
+    """
+    clock = tick_lamport(x_lamport_clock)
+    rental = _get_rental_by_id(rental_id)
+    if rental is None:
+        response.headers["X-Lamport-Clock"] = str(clock)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Locação com ID {rental_id} não encontrada.")
+
+    _ensure_rental_access(rental, user, mode="review", clock=clock)
+
+    current_status = rental.get("status")
+    if current_status != RentalStatus.COMPLETED and current_status != "COMPLETED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Só é possível avaliar locações já finalizadas (COMPLETED).",
+            headers={"X-Lamport-Clock": str(clock)},
+        )
+    if rental.get("reviewed"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Esta locação já foi avaliada.",
+            headers={"X-Lamport-Clock": str(clock)},
+        )
+
+    reviewer_name = (user.name if user else None) or rental.get("renter_name") or "Locatário"
+    try:
+        review_data = await catalog_client.add_review(
+            game_id=rental["game_id"],
+            rental_id=rental_id,
+            reviewer_name=reviewer_name,
+            rating=payload.rating,
+            comment=payload.comment,
+            lamport_clock=clock,
+        )
+        clock = tick_lamport(review_data.get("lamport_clock"))
+    except GameConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc), headers={"X-Lamport-Clock": str(clock)})
+    except GameNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc), headers={"X-Lamport-Clock": str(clock)})
+    except Exception as exc:
+        logger.error(f"Erro ao registrar avaliação da locação {rental_id} no catálogo: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Serviço de catálogo temporariamente indisponível.",
+            headers={"X-Lamport-Clock": str(clock)},
+        )
+
+    updated_rental = {
+        **rental,
+        "reviewed": True,
+        "lamport_clock": clock,
+    }
+    _save_rental(updated_rental)
+    response.headers["X-Lamport-Clock"] = str(clock)
+    return ReviewResponse(**review_data)
 
 
 if __name__ == "__main__":

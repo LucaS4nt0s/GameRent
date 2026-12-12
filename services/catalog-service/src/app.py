@@ -24,6 +24,8 @@ from models import (
     GameReserveRequest,
     GameStatus,
     GameUpdateRequest,
+    ReviewCreateInternalRequest,
+    ReviewPublicResponse,
     SafeUF,
     StatusUpdatePayload,
 )
@@ -138,6 +140,7 @@ def _get_dynamodb_status() -> DynamoDBStatusInfo:
 # verdade é o Amazon DynamoDB; GAMES_DB nasce do seed (build_seed_games) e é sincronizado
 # com a tabela na primeira conexão bem-sucedida.
 GAMES_DB: dict[int, Game] = build_seed_games()
+REVIEWS_DB: dict[str, dict] = {}
 
 # ponytail: scan/get_item com ConsistentRead e filtro Haversine em memória; usar GeoIndex/GSI se acervo crescer >10k itens
 _games_db_loaded = False
@@ -297,6 +300,24 @@ def _can_see_maintenance(
     return bool(owner_id and g.owner_id == owner_id)
 
 
+def _to_public_game(
+    g: Game,
+    meta: dict,
+    *,
+    user: Optional[auth.User] = None,
+    is_admin: bool = False,
+    cls=GamePublicResponse,
+    **extra,
+):
+    """Oculta PII (current_rental_id e current_renter_name) para quem não é dono do jogo nem admin."""
+    data = g.model_dump()
+    can_see_pii = is_admin or (user is not None and g.owner_id == user.sub)
+    if not can_see_pii:
+        data["current_rental_id"] = None
+        data["current_renter_name"] = None
+    return cls(**data, **meta, **extra)
+
+
 def _matches(
     g: Game,
     status_filter: Optional[GameStatus],
@@ -304,6 +325,7 @@ def _matches(
     owner_id: Optional[str],
     city: Optional[str] = None,
     uf: Optional[str] = None,
+    q: Optional[str] = None,
     *,
     include_maintenance: bool = False,
     user: Optional[auth.User] = None,
@@ -318,6 +340,15 @@ def _matches(
         is_admin=is_admin,
     ):
         return False
+    if q and q.strip():
+        needle = normalize_geo_text(q)
+        haystack = (
+            normalize_geo_text(g.title),
+            normalize_geo_text(g.description),
+            normalize_geo_text(g.category),
+        )
+        if not any(needle in field for field in haystack):
+            return False
     return (
         (not status_filter or g.status == status_filter)
         and (not category or g.category.lower() == category.strip().lower())
@@ -481,17 +512,18 @@ def list_games(
     owner_id: Optional[SafeStr] = Query(None, max_length=128),
     city: Optional[SafeStr] = Query(None, min_length=1, max_length=100),
     uf: Optional[SafeUF] = Query(None),
+    q: Optional[SafeStr] = Query(None, max_length=100, description="Busca por texto em título, descrição ou categoria"),
     include_maintenance: bool = Query(False),
     consistency: ConsistencyMode = "strong",
     user: Optional[auth.User] = Depends(auth.optional_user),
     x_admin_token: Optional[str] = Header(default=None),
 ):
-    """FA-02 / FA-07: Lista jogos com filtros opcionais, ocultando MAINTENANCE da vitrine pública."""
+    """FA-02 / FA-07: Lista jogos com filtros opcionais, busca por texto e ocultação de MAINTENANCE/PII."""
     is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
     games, latency_ms = _read_games(consistency)
     meta = _set_read_headers(response, consistency, latency_ms)
     return [
-        GamePublicResponse(**g.model_dump(), **meta)
+        _to_public_game(g, meta, user=user, is_admin=is_admin)
         for g in games
         if _matches(
             g,
@@ -500,6 +532,7 @@ def list_games(
             owner_id,
             city=city,
             uf=uf,
+            q=q,
             include_maintenance=include_maintenance,
             user=user,
             is_admin=is_admin,
@@ -519,18 +552,19 @@ def list_nearby_games(
     owner_id: Optional[SafeStr] = Query(None, max_length=128),
     city: Optional[SafeStr] = Query(None, min_length=1, max_length=100),
     uf: Optional[SafeUF] = Query(None),
+    q: Optional[SafeStr] = Query(None, max_length=100, description="Busca por texto em título, descrição ou categoria"),
     include_maintenance: bool = Query(False),
     consistency: ConsistencyMode = "strong",
     user: Optional[auth.User] = Depends(auth.optional_user),
     x_admin_token: Optional[str] = Header(default=None),
 ):
-    """FA-02 / FA-06 / FA-07: Calcula Haversine com interseção dupla de raios, ocultando MAINTENANCE."""
+    """FA-02 / FA-06 / FA-07: Calcula Haversine com interseção dupla de raios, busca por texto e ocultação de MAINTENANCE/PII."""
     is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
     effective_max_km = max_km if max_km is not None else (radius_km if radius_km is not None else 10.0)
     games, latency_ms = _read_games(consistency)
     meta = _set_read_headers(response, consistency, latency_ms)
     results = [
-        GameNearbyResponse(**g.model_dump(), **meta, distance_km=dist)
+        _to_public_game(g, meta, user=user, is_admin=is_admin, cls=GameNearbyResponse, distance_km=dist)
         for g in games
         if _matches(
             g,
@@ -539,6 +573,7 @@ def list_nearby_games(
             owner_id,
             city=city,
             uf=uf,
+            q=q,
             include_maintenance=include_maintenance,
             user=user,
             is_admin=is_admin,
@@ -576,16 +611,147 @@ def lookup_cep(cep: str = Path(..., max_length=9, description="CEP brasileiro (8
 
 
 @app.get("/games/{game_id}", response_model=GamePublicResponse, tags=["Catálogo"])
-def get_game_by_id(game_id: int, response: Response, consistency: ConsistencyMode = "strong"):
-    """Consulta um jogo específico com seletor de consistência."""
+def get_game_by_id(
+    game_id: int,
+    response: Response,
+    consistency: ConsistencyMode = "strong",
+    user: Optional[auth.User] = Depends(auth.optional_user),
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    """Consulta um jogo específico com seletor de consistência, ocultando MAINTENANCE e PII para terceiros."""
+    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
     game, latency_ms = _read_game(game_id, consistency)
     meta = _set_read_headers(response, consistency, latency_ms)
-    if game is None:
+    is_owner = user is not None and game is not None and game.owner_id == user.sub
+    if game is None or (game.status == GameStatus.MAINTENANCE and not is_admin and not is_owner):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Jogo com ID {game_id} não encontrado no catálogo."
         )
-    return GamePublicResponse(**game.model_dump(), **meta)
+    return _to_public_game(game, meta, user=user, is_admin=is_admin)
+
+
+def _list_reviews_for_game(game_id: int) -> list[dict]:
+    if repository.reviews_table is not None:
+        try:
+            items = repository.scan_reviews_by_game(game_id)
+            for it in items:
+                REVIEWS_DB[it["review_id"]] = it
+            return sorted(items, key=lambda r: r.get("created_at", ""), reverse=True)
+        except Exception as exc:
+            logger.warning(f"Falha ao listar avaliações do jogo {game_id} no DynamoDB: {exc}")
+    items = [r for r in REVIEWS_DB.values() if r.get("game_id") == game_id]
+    return sorted(items, key=lambda r: r.get("created_at", ""), reverse=True)
+
+
+def _core_add_review(
+    game_id: int,
+    rental_id: str,
+    reviewer_name: str,
+    rating: int,
+    comment: Optional[str],
+    clock: int,
+) -> dict:
+    with _lock:
+        game = _get_game_for_mutation(game_id)
+        if game is None:
+            return {"status": 404, "detail": f"Jogo com ID {game_id} não encontrado no catálogo.", "lamport_clock": clock}
+
+        review_id = rental_id
+        if review_id in REVIEWS_DB:
+            return {"status": 409, "detail": "Esta locação já foi avaliada.", "lamport_clock": clock}
+
+        review = {
+            "review_id": review_id,
+            "game_id": game_id,
+            "rental_id": rental_id,
+            "reviewer_name": reviewer_name,
+            "rating": int(rating),
+            "comment": comment,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        if repository.reviews_table is not None:
+            try:
+                repository.put_review(review)
+            except Exception as exc:
+                if is_conditional_failure(exc):
+                    return {"status": 409, "detail": "Esta locação já foi avaliada.", "lamport_clock": clock}
+                logger.error(f"Falha ao gravar avaliação da locação {rental_id} no DynamoDB: {exc}")
+                return {"status": 503, "detail": "Serviço de persistência temporariamente indisponível.", "lamport_clock": clock}
+
+        REVIEWS_DB[review_id] = review
+
+        all_reviews = _list_reviews_for_game(game_id)
+        if not any(r["review_id"] == review_id for r in all_reviews):
+            all_reviews.append(review)
+        count = len(all_reviews)
+        avg = round(sum(int(r["rating"]) for r in all_reviews) / count, 2)
+
+        updated_game = game.model_copy(
+            update={
+                "average_rating": avg,
+                "reviews_count": count,
+                "lamport_clock": clock,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        if _get_ddb_table() is not None:
+            try:
+                repository.update_game_rating(game_id, avg, count, clock)
+            except Exception as exc:
+                logger.warning(f"Falha ao atualizar agregados de avaliação do jogo {game_id} no DynamoDB: {exc}")
+        GAMES_DB[game_id] = updated_game
+
+    logger.info(f"[LAMPORT={clock}] Avaliação registrada: Jogo={game_id}, Rental={rental_id}, Nota={rating}, Média={avg} ({count})")
+    return {"status": 201, "data": ReviewPublicResponse(**review).model_dump(), "lamport_clock": clock}
+
+
+@app.post("/games/{game_id}/reviews", response_model=ReviewPublicResponse, status_code=status.HTTP_201_CREATED, tags=["Avaliações"])
+def create_game_review_internal(
+    game_id: int,
+    payload: ReviewCreateInternalRequest,
+    response: Response,
+    x_lamport_clock: Optional[int] = Header(default=None),
+    _internal: None = Depends(auth.require_service_or_admin),
+):
+    """Rota interna S2S chamada pelo rental-service para persistir avaliação e recalcular a média do jogo."""
+    incoming_clock = x_lamport_clock if x_lamport_clock is not None else payload.lamport_clock
+    clock = tick_lamport(incoming_clock)
+    response.headers["X-Lamport-Clock"] = str(clock)
+    res = _core_add_review(
+        game_id=game_id,
+        rental_id=payload.rental_id,
+        reviewer_name=payload.reviewer_name,
+        rating=payload.rating,
+        comment=payload.comment,
+        clock=clock,
+    )
+    if res["status"] != 201:
+        raise HTTPException(status_code=res["status"], detail=res["detail"], headers={"X-Lamport-Clock": str(clock)})
+    return res["data"]
+
+
+@app.get("/games/{game_id}/reviews", response_model=List[ReviewPublicResponse], tags=["Avaliações"])
+def list_game_reviews(
+    game_id: int,
+    response: Response,
+    x_lamport_clock: Optional[int] = Header(default=None),
+    user: Optional[auth.User] = Depends(auth.optional_user),
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    """Lista avaliações públicas de um jogo (sem expor e-mail do avaliador)."""
+    clock = tick_lamport(x_lamport_clock)
+    response.headers["X-Lamport-Clock"] = str(clock)
+    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
+    game, _ = _read_game(game_id, "strong")
+    is_owner = user is not None and game is not None and game.owner_id == user.sub
+    if game is None or (game.status == GameStatus.MAINTENANCE and not is_admin and not is_owner):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Jogo com ID {game_id} não encontrado no catálogo.",
+        )
+    return [ReviewPublicResponse(**r) for r in _list_reviews_for_game(game_id)]
 
 
 def _core_update_status(
@@ -635,9 +801,9 @@ def _core_update_status(
             # desde a leitura forte acima. Sem isso, o put_item sobrescreve uma reserva concorrente.
             try:
                 repository.put_game(updated, condition={
-                    "ConditionExpression": "attribute_exists(id) AND #v = :expected",
-                    "ExpressionAttributeNames": {"#v": "version"},
-                    "ExpressionAttributeValues": {":expected": expected_version},
+                    "ConditionExpression": "attribute_exists(id) AND #v = :expected AND #st <> :rented",
+                    "ExpressionAttributeNames": {"#v": "version", "#st": "status"},
+                    "ExpressionAttributeValues": {":expected": expected_version, ":rented": GameStatus.RENTED.value},
                 })
             except Exception as exc:
                 current = _get_game_for_mutation(game_id)
@@ -701,6 +867,13 @@ def _core_update_game(
                 "lamport_clock": clock,
             }
 
+        if game.status == GameStatus.RENTED:
+            return {
+                "status": 409,
+                "detail": f"Não é possível editar o jogo '{game.title}' enquanto estiver alugado.",
+                "lamport_clock": clock,
+            }
+
         if payload.version is not None and payload.version != game.version:
             return {
                 "status": 409,
@@ -727,9 +900,9 @@ def _core_update_game(
         if table is not None:
             try:
                 repository.put_game(updated, condition={
-                    "ConditionExpression": "attribute_exists(id) AND #v = :expected",
-                    "ExpressionAttributeNames": {"#v": "version"},
-                    "ExpressionAttributeValues": {":expected": expected_version},
+                    "ConditionExpression": "attribute_exists(id) AND #v = :expected AND #st <> :rented",
+                    "ExpressionAttributeNames": {"#v": "version", "#st": "status"},
+                    "ExpressionAttributeValues": {":expected": expected_version, ":rented": GameStatus.RENTED.value},
                 })
             except Exception as exc:
                 current = _get_game_for_mutation(game_id)
@@ -1084,7 +1257,7 @@ def _normalize_sqs_url(queue_url: str, endpoint: Optional[str]) -> str:
     return queue_url
 
 
-SQS_DETERMINISTIC_STATUSES = {200, 400, 403, 404, 409}
+SQS_DETERMINISTIC_STATUSES = {200, 201, 400, 403, 404, 409}
 
 
 def _get_or_create_sqs_queue(sqs, name: str, endpoint: Optional[str], attributes: Optional[dict] = None) -> str:
@@ -1229,6 +1402,15 @@ def _process_sqs_message(sqs, req_url: str, msg: dict, endpoint: Optional[str]) 
                 res = {"status": 403, "detail": "Liberação forçada não é permitida via SQS.", "lamport_clock": clock}
             else:
                 res = _core_release(payload["game_id"], payload.get("rental_id"), False, clock)
+        elif action == "add_review":
+            res = _core_add_review(
+                game_id=int(payload["game_id"]),
+                rental_id=payload["rental_id"],
+                reviewer_name=payload["reviewer_name"],
+                rating=int(payload["rating"]),
+                comment=payload.get("comment"),
+                clock=clock,
+            )
         elif action == "get_game":
             gid = payload["game_id"]
             game, _ = _read_game(gid, "strong")
