@@ -127,7 +127,7 @@ export default function GameDetail({ id, user, loc, refreshKey, myRentals = [], 
             <span className="price">
               {brl(game.price_per_day)} <small>/dia</small>
             </span>
-            <RentAction big game={game} mine={mine} myRental={myRental} onRent={onRent} onReturn={onReturn} returning={returning} blocked={blocked} />
+            <RentAction big game={game} user={user} mine={mine} myRental={myRental} onRent={onRent} onReturn={onReturn} returning={returning} blocked={blocked} />
           </div>
           {mine && <p className="hint">Este jogo é seu: edite, pause ou exclua em Meus jogos.</p>}
           {!mine && !myRental && game.status === 'RENTED' && <p className="hint">Alguém está com esse jogo agora. Volte em alguns dias.</p>}

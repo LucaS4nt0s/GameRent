@@ -96,7 +96,22 @@ function Shell() {
     }
   }, [user, path, notify])
 
+  // Sem login, guarda o jogo e manda para entrar ou criar conta; depois do login o aluguel continua daqui
+  function askLogin(game) {
+    const from = here()
+    try {
+      sessionStorage.setItem('jogai.pendingRent', JSON.stringify({ game, from }))
+    } catch {
+      // ignora
+    }
+    navigate(loginPath(from))
+  }
+
   function startRent(game) {
+    if (!user) {
+      askLogin(game)
+      return
+    }
     if (isOwner(game, user)) {
       notify('Esse anúncio é seu: gerencie em Meus jogos.', 'error')
       return
@@ -106,14 +121,9 @@ function Shell() {
 
   async function confirmRent(days) {
     if (!user) {
-      const from = here()
-      try {
-        sessionStorage.setItem('jogai.pendingRent', JSON.stringify({ game: renting, from }))
-      } catch {
-        // ignora
-      }
+      const game = renting
       setRenting(null)
-      navigate(loginPath(from))
+      askLogin(game)
       return
     }
     if (isOwner(renting, user)) {
