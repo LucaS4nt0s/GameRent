@@ -43,6 +43,7 @@ export default function SagaLab({ games, reload, notify }) {
     setPersisted(null)
     const log = []
     let blocker = null
+    let result = null
     try {
       if (mode === 'conflict') {
         const target = order[order.length - 1]
@@ -68,18 +69,23 @@ export default function SagaLab({ games, reload, notify }) {
         ...LAB_RENTER,
       })
 
+      result = { mode, status: res.status, ok: res.ok, body: res.body || {}, error: res.error, lamport: res.meta?.lamport_clock, log, order }
+    } catch (err) {
+      notify(`Falha de rede no checkout: ${err.message}`, 'error')
+    } finally {
+      // Encerra a locação do concorrente mesmo se o checkout falhar por rede,
+      // para o jogo não ficar preso como RENTED depois da demonstração.
       if (blocker) {
         try {
           await api.rental.returnRental(blocker.rental_id)
           log.push(`Locação do concorrente encerrada: jogo #${blocker.game_id} liberado de novo.`)
         } catch (err) {
-          log.push(`Não deu para encerrar a locação do concorrente (${err.message}). Use a aba Acervo (técnico).`)
+          const msg = `Não deu para encerrar a locação do concorrente (${err.message}). Use a aba Acervo (técnico).`
+          log.push(msg)
+          if (!result) notify(msg, 'error')
         }
       }
-      setRun({ mode, status: res.status, ok: res.ok, body: res.body || {}, error: res.error, lamport: res.meta?.lamport_clock, log, order })
-    } catch (err) {
-      notify(`Falha de rede no checkout: ${err.message}`, 'error')
-    } finally {
+      if (result) setRun(result)
       setRunning(false)
       await reload().catch(() => {})
     }

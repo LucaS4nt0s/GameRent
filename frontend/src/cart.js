@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 /*
  * Carrinho multi-jogos do Jogaí, guardado no navegador (localStorage "jogai.cart").
@@ -44,28 +44,33 @@ function write(items) {
 
 export function useCart() {
   const [items, setItems] = useState(read)
+  // Cópia síncrona do carrinho: vale mesmo com o localStorage bloqueado e entre
+  // duas chamadas de add() feitas antes do React renderizar de novo
+  const itemsRef = useRef(items)
 
   // Mantém várias abas do Jogaí com o mesmo carrinho
   useEffect(() => {
     const onStorage = (event) => {
-      if (event.key === CART_KEY) setItems(read())
+      if (event.key !== CART_KEY) return
+      const next = read()
+      itemsRef.current = next
+      setItems(next)
     }
     window.addEventListener('storage', onStorage)
     return () => window.removeEventListener('storage', onStorage)
   }, [])
 
   const update = useCallback((fn) => {
-    setItems((current) => {
-      const next = fn(current)
-      write(next)
-      return next
-    })
+    const next = fn(itemsRef.current)
+    itemsRef.current = next
+    write(next)
+    setItems(next)
   }, [])
 
   // Devolve '' quando entrou no carrinho, ou o motivo de não ter entrado
   const add = useCallback(
     (game, days = 2) => {
-      const current = read()
+      const current = itemsRef.current
       if (current.some((item) => String(item.game.id) === String(game.id))) return 'Esse jogo já está no seu carrinho.'
       if (current.length >= MAX_ITEMS) return `O carrinho aceita até ${MAX_ITEMS} jogos por pedido.`
       if (game.status !== 'AVAILABLE') return 'Esse jogo não está disponível agora.'
