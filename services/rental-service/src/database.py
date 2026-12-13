@@ -272,6 +272,22 @@ class RentalsRepository:
             return
         tbl.put_item(Item=_to_ddb_value(record))
 
+    def put_saga_if_absent(self, record: dict) -> bool:
+        """Grava a Saga atomicamente apenas se saga_id ainda não existir (trava de idempotência)."""
+        tbl = self.sagas_table
+        if tbl is None:
+            return True
+        try:
+            tbl.put_item(
+                Item=_to_ddb_value(record),
+                ConditionExpression="attribute_not_exists(saga_id)",
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
     def get_saga(self, saga_id: str) -> Optional[dict]:
         tbl = self.sagas_table
         if tbl is None:

@@ -176,6 +176,9 @@ def _get_rental_by_id(rental_id: str) -> Optional[dict]:
     return dict(cached) if cached else None
 
 
+_saga_lock = threading.Lock()
+
+
 def _save_saga(record: dict) -> dict:
     saga_id = record["saga_id"]
     record_copy = dict(record)
@@ -184,8 +187,34 @@ def _save_saga(record: dict) -> dict:
             repository.put_saga(record_copy)
         except Exception as exc:
             logger.error(f"Falha ao persistir Saga {saga_id} no DynamoDB: {exc}")
-    SAGAS_DB[saga_id] = record_copy
+    with _saga_lock:
+        SAGAS_DB[saga_id] = record_copy
     return record_copy
+
+
+def _claim_saga(record: dict) -> tuple[bool, Optional[dict]]:
+    """Grava a Saga como STARTED atomicamente (put_item condicional + lock local).
+
+    Retorna (True, None) se reservou, ou (False, existing) se saga_id já existir.
+    """
+    saga_id = record["saga_id"]
+    record_copy = dict(record)
+    if repository.sagas_table is not None:
+        try:
+            created = repository.put_saga_if_absent(record_copy)
+            if not created:
+                return False, _get_saga_by_id(saga_id)
+            with _saga_lock:
+                SAGAS_DB[saga_id] = record_copy
+            return True, None
+        except Exception as exc:
+            logger.error(f"Falha ao registrar Saga STARTED {saga_id} no DynamoDB: {exc}")
+    with _saga_lock:
+        existing = SAGAS_DB.get(saga_id)
+        if existing is not None:
+            return False, dict(existing)
+        SAGAS_DB[saga_id] = record_copy
+    return True, None
 
 
 def _get_saga_by_id(saga_id: str) -> Optional[dict]:
@@ -632,17 +661,53 @@ async def checkout_cart_saga(
         renter_name = payload.renter_name or (user.name if user else "Locatário")
         renter_id = None
 
-    # 1. Idempotência
-    if payload.idempotency_key:
-        existing = _find_saga_by_idempotency_key(payload.idempotency_key, renter_email)
-        if existing is not None:
-            response.headers["X-Lamport-Clock"] = str(clock)
-            if existing.get("status") == "COMPLETED":
-                return _hydrate_saga_response(existing, idempotent_replay=True)
-            return _saga_failure_response(existing, clock, idempotent_replay=True)
-
-    saga_id = str(uuid.uuid4())
+    # 1. Trava atômica de idempotência + registro inicial STARTED antes de reservar
+    saga_id = (
+        str(uuid.uuid5(uuid.NAMESPACE_URL, f"gamerent:saga:{renter_email}:{payload.idempotency_key}"))
+        if payload.idempotency_key
+        else str(uuid.uuid4())
+    )
     created_at = datetime.now(timezone.utc).isoformat()
+    initial_saga = {
+        "saga_id": saga_id,
+        "status": "STARTED",
+        "renter_email": renter_email,
+        "renter_name": renter_name,
+        "payment_method": payload.payment_method.value,
+        "idempotency_key": payload.idempotency_key,
+        "total_price": 0.0,
+        "rental_ids": [],
+        "failed_game_id": None,
+        "failure_status": None,
+        "failure_detail": None,
+        "steps": [],
+        "lamport_clock": clock,
+        "created_at": created_at,
+        "completed_at": None,
+    }
+    claimed, existing = _claim_saga(initial_saga)
+    if not claimed:
+        if existing is None:
+            existing = _get_saga_by_id(saga_id) or initial_saga
+        response.headers["X-Lamport-Clock"] = str(clock)
+        if existing.get("status") == "COMPLETED":
+            return _hydrate_saga_response(existing, idempotent_replay=True)
+        if existing.get("status") == "STARTED":
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                content={
+                    "detail": "Checkout com esta idempotency_key já está em andamento.",
+                    "saga_id": existing["saga_id"],
+                    "status": "STARTED",
+                    "failed_game_id": None,
+                    "steps": existing.get("steps") or [],
+                    "lamport_clock": existing.get("lamport_clock", clock),
+                    "idempotent_replay": True,
+                },
+                headers={"X-Lamport-Clock": str(clock)},
+            )
+        return _saga_failure_response(existing, clock, idempotent_replay=True)
+
     steps: List[dict] = []
 
     def _record_step(
@@ -798,8 +863,9 @@ async def checkout_cart_saga(
         logger.warning(f"[SAGA={saga_id}] Rollback concluído (status={saga_status}, http={failure_status}, failed_game={failed_game_id})")
         return _saga_failure_response(saga_record, clock)
 
-    # 6. Persistência das locações confirmadas (em caso de erro de DB, compensa tudo)
+    # 6. Persistência das locações confirmadas (em caso de erro de DB, cancela as já salvas e compensa tudo)
     created_rentals: List[RentalResponse] = []
+    persisted_records: List[dict] = []
     try:
         for entry in reserved:
             item = entry["item"]
@@ -830,9 +896,43 @@ async def checkout_cart_saga(
                 "reviewed": False,
             }
             created_rentals.append(_save_rental(rental_rec))
+            persisted_records.append(rental_rec)
     except Exception as exc:
         logger.error(f"[SAGA={saga_id}] Erro ao persistir locações da Saga: {exc}. Executando compensação.")
+        cancel_failed = False
+        for rec in reversed(persisted_records):
+            clock = tick_lamport()
+            try:
+                _save_rental(
+                    {
+                        **rec,
+                        "status": RentalStatus.CANCELLED,
+                        "cancelled_at": datetime.now(timezone.utc).isoformat(),
+                        "lamport_clock": clock,
+                    }
+                )
+                _record_step(
+                    "COMPENSATE_RENTAL",
+                    "COMPENSATED",
+                    game_id=rec["game_id"],
+                    rental_id=rec["rental_id"],
+                    detail=f"Locação {rec['rental_id']} marcada como CANCELLED.",
+                    clk=clock,
+                )
+            except Exception as cancel_exc:
+                cancel_failed = True
+                logger.critical(f"[SAGA={saga_id}] Falha ao cancelar locação {rec['rental_id']} na compensação: {cancel_exc}")
+                _record_step(
+                    "COMPENSATE_RENTAL",
+                    "COMPENSATION_FAILED",
+                    game_id=rec["game_id"],
+                    rental_id=rec["rental_id"],
+                    detail=f"Falha ao cancelar locação {rec['rental_id']}: {cancel_exc}",
+                    clk=clock,
+                )
         saga_status = await _compensate_all()
+        if cancel_failed:
+            saga_status = "FAILED_COMPENSATION"
         saga_record = _save_saga(
             {
                 "saga_id": saga_id,

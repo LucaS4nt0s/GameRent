@@ -349,6 +349,29 @@ if __name__ == "__main__":
         statuses = sorted([r1[0], r2[0]])
         check("Concorrência cruzada [101,102] vs [102,101] -> exatamente 1 vence (201) e 1 faz rollback (409)", statuses == [201, 409], statuses)
 
+        # 4e. Duplo clique simultâneo com a mesma idempotency_key -> apenas 1 Saga executa
+        def _dbl():
+            return req(
+                f"{RENTAL}/rentals/checkout",
+                "POST",
+                {
+                    "items": [{"game_id": 103, "rental_days": 1}, {"game_id": 104, "rental_days": 1}],
+                    "payment_method": "PIX",
+                    "idempotency_key": "idem-race-001",
+                },
+                bia,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            d1, d2 = pool.submit(_dbl), pool.submit(_dbl)
+            res_d1, res_d2 = d1.result(), d2.result()
+        s_dbl = sorted([res_d1[0], res_d2[0]])
+        check(
+            "Duplo clique simultâneo com mesma idempotency_key -> mesma saga_id sem execução dupla",
+            s_dbl in ([201, 201], [201, 409]) and res_d1[1]["saga_id"] == res_d2[1]["saga_id"],
+            (s_dbl, res_d1[1].get("saga_id"), res_d2[1].get("saga_id")),
+        )
+
         print("\nOK: Todos os critérios de aceite da Issue #77 validados com sucesso!")
     finally:
         for p in procs:
