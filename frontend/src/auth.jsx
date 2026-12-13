@@ -27,7 +27,7 @@ const AuthContext = createContext(null)
 function readSession() {
   try {
     const session = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null')
-    if (!session || session.provider !== PROVIDER) return null
+    if (!session || typeof session !== 'object' || session.provider !== PROVIDER) return null
     // Token vencido sem refresh_token: sessão acabou. Com refresh_token, o efeito abaixo renova.
     if (session.expiresAt && Date.now() > session.expiresAt && !session.refreshToken) return null
     return session
@@ -164,7 +164,9 @@ export function AuthProvider({ children }) {
       // Cognito: devolve { session } ou { challenge } (ex.: NEW_PASSWORD_REQUIRED)
       async signIn(email, password) {
         const result = await cognito.signIn(email.trim().toLowerCase(), password)
-        if (result.session) apply(result.session)
+        // Com desafio (ex.: NEW_PASSWORD_REQUIRED), result.session é o Session do Cognito (texto),
+        // não a sessão do usuário: só entra depois que o desafio for concluído
+        if (result.session && !result.challenge) apply(result.session)
         return result
       },
       async completeNewPassword(email, password, challengeSession, name) {
