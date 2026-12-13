@@ -30,7 +30,8 @@
         "sqs:SendMessage",
         "sqs:ReceiveMessage",
         "sqs:DeleteMessage",
-        "sqs:GetQueueAttributes"
+        "sqs:GetQueueAttributes",
+        "sqs:SetQueueAttributes"
       ],
       "Resource": "arn:aws:sqs:sa-east-1:*:gamerent_*"
     },
