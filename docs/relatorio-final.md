@@ -384,11 +384,42 @@ Prints coletados na AWS depois do deploy final da `main` (issue #75), em
 | Evidência                                                         | Arquivo                                   |
 |-------------------------------------------------------------------|-------------------------------------------|
 | Saída do `infra/deploy.sh` e `docker compose ps` na EC2           | `ef-01-deploy-e-compose-ps.png`           |
-| Cadastro, código de confirmação e login no Cognito                | `ef-02-cognito-cadastro-login.png`        |
+| Login no Cognito (tela de entrada e conta logada)                 | `ef-02-cognito-cadastro-login.png`        |
 | Carrinho e Saga em produção                                       | `ef-03-carrinho-saga.png`                 |
 | SSM Parameter Store (`/gamerent/prod/*` como `SecureString`)      | `ef-04-ssm-parameter-store.png`           |
 | Alarmes do CloudWatch (CPU, status check, auto-recover e DLQ)     | `ef-05-cloudwatch-alarmes.png`            |
 | Distribuição do CloudFront                                        | `ef-06-cloudfront.png`                    |
+
+**Deploy final da `main`.** Em 13/12/2026 o commit `6c1d432` (merge do PR #86, `dev` → `main`) foi
+publicado na EC2 com `infra/deploy.sh`, executado pelo SSM Run Command, sem abrir SSH. Antes, o
+`infra/setup_iam.sh` aplicou na role da instância a permissão `sqs:SetQueueAttributes` (#78). Os cinco
+containers da aplicação sobem saudáveis, com os backends publicados só em `127.0.0.1`, e o health pelo
+Nginx alterna entre `catalog-1` e `catalog-2`:
+
+![Deploy da main e docker compose ps na EC2](diagrams/entrega-final/ef-01-deploy-e-compose-ps.png)
+
+**Login no Cognito.** A senha vai direto do navegador para o Amazon Cognito (API nativa, sem Hosted
+UI); o site só guarda o `id_token`, que os serviços validam por JWKS. À esquerda, a tela de entrada; à
+direita, a conta de demonstração logada (e-mail ocultado no print):
+
+![Login no Cognito em produção](diagrams/entrega-final/ef-02-cognito-cadastro-login.png)
+
+**Carrinho e Saga em produção.** Pedido com Codenames e Splendor (2 dias cada, Pix simulado): a Saga
+`7ca9ef27-…` reservou os dois jogos no catálogo via SQS, em ordem crescente de `game_id`, e respondeu
+`201` com 2 locações e total de R$ 46,00. No log do `rental-service`:
+`[SAGA=7ca9ef27-129a-5cb8-bca8-8747473361c5] Checkout concluído com 2 locação(ões), total=R$ 46.00`.
+
+![Carrinho e Saga concluída em produção](diagrams/entrega-final/ef-03-carrinho-saga.png)
+
+**O que o teste em produção revelou.** Duas situações que não apareciam no ambiente local:
+
+- **Conta criada pelo admin ficava sem token.** No primeiro login com senha temporária o Cognito
+  devolve o desafio `NEW_PASSWORD_REQUIRED`, e o front guardava o `Session` desse desafio como se
+  fosse a sessão do usuário: o topo mostrava a pessoa logada, mas sem `id_token`, e o carrinho
+  recebia `401`. Corrigido no PR #87 (a sessão só é aplicada sem desafio).
+- **Primeiro checkout levou 20 s.** A tabela `gamerent_sagas` não existia na AWS e o `rental-service`
+  a criou no primeiro checkout, esperando de forma síncrona até ela ficar ativa. Os checkouts seguintes
+  não pagam esse custo; o ideal é criar a tabela no provisionamento, junto com as outras.
 
 **Segredos no SSM Parameter Store.** `ADMIN_TOKEN` e `SERVICE_TOKEN` como `SecureString` (KMS); os IDs
 do Cognito ficam como `String` por serem públicos. O console mostra só nomes e tipos:
