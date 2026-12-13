@@ -10,7 +10,6 @@
 #   ADMIN_TOKEN            SecureString  header X-Admin-Token da liberação forçada
 #   COGNITO_USER_POOL_ID   String        ID do User Pool (não é segredo)
 #   COGNITO_CLIENT_ID      String        App client público (não é segredo)
-#   VITE_COGNITO_DOMAIN    String        domínio do Cognito (opcional)
 #
 # Uso (da sua máquina, com AWS CLI de um usuário administrador):
 #   ./infra/setup_ssm_secrets.sh                 # gera SERVICE_TOKEN/ADMIN_TOKEN novos se não existirem
@@ -83,7 +82,7 @@ for secret in SERVICE_TOKEN ADMIN_TOKEN; do
   put "$secret" SecureString "$value"
 done
 
-for plain in COGNITO_USER_POOL_ID COGNITO_CLIENT_ID VITE_COGNITO_DOMAIN; do
+for plain in COGNITO_USER_POOL_ID COGNITO_CLIENT_ID; do
   value="${!plain:-}"
   if [[ -n "$value" ]]; then
     put "$plain" String "$value"

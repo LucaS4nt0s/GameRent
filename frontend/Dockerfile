@@ -20,8 +20,14 @@ RUN npm run build
 # 1.28+: a diretiva "resolve" no upstream só existe no Nginx OSS >= 1.27.3
 FROM nginx:1.28-alpine
 
+ARG VITE_COGNITO_REGION=sa-east-1
+ENV VITE_COGNITO_REGION=$VITE_COGNITO_REGION
+
 COPY nginx.conf /etc/nginx/conf.d/default.conf
-COPY nginx/security-headers.conf nginx/proxy-common.conf /etc/nginx/snippets/
+COPY nginx/security-headers.conf /etc/nginx/snippets/security-headers.conf.template
+COPY nginx/proxy-common.conf /etc/nginx/snippets/proxy-common.conf
+COPY nginx/render-csp.sh /docker-entrypoint.d/25-render-csp.sh
+RUN sed -i 's/\r$//' /docker-entrypoint.d/25-render-csp.sh && chmod +x /docker-entrypoint.d/25-render-csp.sh && /docker-entrypoint.d/25-render-csp.sh
 COPY --from=build /app/dist /usr/share/nginx/html
 
 EXPOSE 80

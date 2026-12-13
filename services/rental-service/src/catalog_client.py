@@ -342,7 +342,7 @@ class CatalogClient:
 
     async def _send_and_wait(self, action: str, payload: dict) -> Dict[str, Any]:
         self._loop = asyncio.get_running_loop()
-        self._ensure_queues()
+        await asyncio.to_thread(self._ensure_queues)
         corr_id = str(uuid.uuid4())
         future = self._loop.create_future()
         with self._lock:
@@ -359,7 +359,8 @@ class CatalogClient:
         }
 
         try:
-            self.sqs.send_message(
+            await asyncio.to_thread(
+                self.sqs.send_message,
                 QueueUrl=self.req_queue_url,
                 MessageBody=json.dumps(msg_body),
             )
@@ -577,34 +578,3 @@ class CatalogClient:
                 raise CatalogCommunicationError(f"Erro ao registrar avaliação no catálogo: {response.status_code}")
 
         return await self._execute_with_resilience(f"http:add_review:{game_id}", _call)
-
-    async def set_game_status(self, game_id: int, new_status: str, lamport_clock: Optional[int] = None) -> bool:
-        """
-        [DEPRECADO / LEGADO — Issue #9]: Atualização de status via PATCH /games/{id}/status.
-        Substituído pelo fluxo atômico S2S direto via reserve_game() e release_game() para eliminar
-        condições de corrida (double-booking). Mantido apenas para compatibilidade retroativa.
-        """
-        clk = lamport_clock if lamport_clock is not None else get_lamport_time()
-        if self.use_sqs:
-            res = await self._send_and_wait("set_status", {
-                "game_id": game_id,
-                "status": new_status,
-                "lamport_clock": clk,
-            })
-            return res is not None
-
-        url = f"{self.base_url}/games/{game_id}/status"
-        await naming.resolve_async(self.base_url)
-        headers = self._http_headers(clk, include_json=True)
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.patch(url, json={"status": new_status}, headers=headers)
-            if response.status_code == 200:
-                logger.info(f"Status do jogo {game_id} atualizado com sucesso no catálogo remoto.")
-                return True
-            else:
-                logger.warning(f"Falha ao atualizar status no catálogo. Código: {response.status_code}")
-                return False
-        except httpx.RequestError as exc:
-            logger.error(f"Falha de rede na atualização de status em {url}: {exc}")
-            raise CatalogCommunicationError(f"Erro de comunicação ao atualizar catálogo: {exc}")
