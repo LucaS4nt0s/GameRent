@@ -300,6 +300,13 @@ def _can_see_maintenance(
     return bool(owner_id and g.owner_id == owner_id)
 
 
+def _is_read_admin(user: Optional[auth.User], x_admin_token: Optional[str]) -> bool:
+    """Admin para leitura de PII/MAINTENANCE: JWT admin, X-Admin-Token ou modo demo local aberto."""
+    if (user and user.is_admin) or auth.verify_admin_token(x_admin_token):
+        return True
+    return auth.AUTH_PROVIDER == "none" and not PRODUCTION_AWS and ADMIN_TOKEN is None
+
+
 def _to_public_game(
     g: Game,
     meta: dict,
@@ -519,7 +526,7 @@ def list_games(
     x_admin_token: Optional[str] = Header(default=None),
 ):
     """FA-02 / FA-07: Lista jogos com filtros opcionais, busca por texto e ocultação de MAINTENANCE/PII."""
-    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
+    is_admin = _is_read_admin(user, x_admin_token)
     games, latency_ms = _read_games(consistency)
     meta = _set_read_headers(response, consistency, latency_ms)
     return [
@@ -559,7 +566,7 @@ def list_nearby_games(
     x_admin_token: Optional[str] = Header(default=None),
 ):
     """FA-02 / FA-06 / FA-07: Calcula Haversine com interseção dupla de raios, busca por texto e ocultação de MAINTENANCE/PII."""
-    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
+    is_admin = _is_read_admin(user, x_admin_token)
     effective_max_km = max_km if max_km is not None else (radius_km if radius_km is not None else 10.0)
     games, latency_ms = _read_games(consistency)
     meta = _set_read_headers(response, consistency, latency_ms)
@@ -619,7 +626,7 @@ def get_game_by_id(
     x_admin_token: Optional[str] = Header(default=None),
 ):
     """Consulta um jogo específico com seletor de consistência, ocultando MAINTENANCE e PII para terceiros."""
-    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
+    is_admin = _is_read_admin(user, x_admin_token)
     game, latency_ms = _read_game(game_id, consistency)
     meta = _set_read_headers(response, consistency, latency_ms)
     is_owner = user is not None and game is not None and game.owner_id == user.sub
@@ -743,7 +750,7 @@ def list_game_reviews(
     """Lista avaliações públicas de um jogo (sem expor e-mail do avaliador)."""
     clock = tick_lamport(x_lamport_clock)
     response.headers["X-Lamport-Clock"] = str(clock)
-    is_admin = bool((user and user.is_admin) or auth.verify_admin_token(x_admin_token))
+    is_admin = _is_read_admin(user, x_admin_token)
     game, _ = _read_game(game_id, "strong")
     is_owner = user is not None and game is not None and game.owner_id == user.sub
     if game is None or (game.status == GameStatus.MAINTENANCE and not is_admin and not is_owner):
@@ -801,9 +808,12 @@ def _core_update_status(
             # desde a leitura forte acima. Sem isso, o put_item sobrescreve uma reserva concorrente.
             try:
                 repository.put_game(updated, condition={
-                    "ConditionExpression": "attribute_exists(id) AND #v = :expected AND #st <> :rented",
+                    "ConditionExpression": "attribute_exists(id) AND #v = :expected AND #st = :expected_status",
                     "ExpressionAttributeNames": {"#v": "version", "#st": "status"},
-                    "ExpressionAttributeValues": {":expected": expected_version, ":rented": GameStatus.RENTED.value},
+                    "ExpressionAttributeValues": {
+                        ":expected": expected_version,
+                        ":expected_status": game.status.value,
+                    },
                 })
             except Exception as exc:
                 current = _get_game_for_mutation(game_id)
@@ -900,9 +910,12 @@ def _core_update_game(
         if table is not None:
             try:
                 repository.put_game(updated, condition={
-                    "ConditionExpression": "attribute_exists(id) AND #v = :expected AND #st <> :rented",
+                    "ConditionExpression": "attribute_exists(id) AND #v = :expected AND #st = :expected_status",
                     "ExpressionAttributeNames": {"#v": "version", "#st": "status"},
-                    "ExpressionAttributeValues": {":expected": expected_version, ":rented": GameStatus.RENTED.value},
+                    "ExpressionAttributeValues": {
+                        ":expected": expected_version,
+                        ":expected_status": game.status.value,
+                    },
                 })
             except Exception as exc:
                 current = _get_game_for_mutation(game_id)

@@ -12,7 +12,7 @@ export function goToSection(id) {
   }
 }
 
-export default function Header({ user, withYou = 0, cityLabel, onLogout, variant = 'light' }) {
+export default function Header({ user, withYou = 0, cartCount = 0, onCart, cityLabel, onLogout, variant = 'light' }) {
   const [scrolled, setScrolled] = useState(false)
   const [menu, setMenu] = useState(false)
   const menuRef = useRef(null)
@@ -60,6 +60,12 @@ export default function Header({ user, withYou = 0, cityLabel, onLogout, variant
             <button className={`city-pill ${cityLabel === 'Escolha sua cidade' ? 'ask' : ''}`} type="button" onClick={() => goToSection('buscar')} title="Alterar cidade">
               <Icon id="pin" />
               <span className="lbl">{cityLabel}</span>
+            </button>
+          )}
+          {variant !== 'admin' && (
+            <button className={`cart-btn ${cartCount > 0 ? 'has' : ''}`} type="button" onClick={onCart} aria-label={`Carrinho com ${cartCount} ${cartCount === 1 ? 'jogo' : 'jogos'}`} title="Carrinho">
+              <Icon id="bag" />
+              {cartCount > 0 && <b>{cartCount}</b>}
             </button>
           )}
           {user && withYou > 0 && variant !== 'admin' && (

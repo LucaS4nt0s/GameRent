@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 /*
  * Imagem do jogo: usa a foto (image_url) quando existe e carrega; senão, desenha uma
@@ -135,6 +135,8 @@ export function IllustratedBox({ title, seed = title, crop = false }) {
 
 export default function GameImage({ game, title, crop = false }) {
   const [failed, setFailed] = useState(false)
+  // Outra foto (ou outro jogo no mesmo lugar da tela): tenta carregar de novo
+  useEffect(() => setFailed(false), [game?.image_url])
   if (game.image_url && !failed) {
     return (
       <img
