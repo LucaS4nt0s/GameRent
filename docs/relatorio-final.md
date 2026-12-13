@@ -401,6 +401,12 @@ check, auto-recover da EC2 e mensagens na DLQ, todos em `OK` e com aviso por e-m
 
 ![CloudWatch — alarmes do GameRent](diagrams/entrega-final/ef-05-cloudwatch-alarmes.png)
 
+**CloudFront.** Distribuição `d3ny5ufkwoh9tp.cloudfront.net` habilitada, com origem na EC2 (Nginx na
+porta 8080). Em 13/12/2026 a origem foi reapontada para o novo endereço da instância, depois de um
+reinício que trocou o IP público (seção 8):
+
+![CloudFront — distribuição do Jogaí](diagrams/entrega-final/ef-06-cloudfront.png)
+
 As evidências de nomeação, IAM e DynamoDB da Entrega 3 continuam válidas e estão em
 `docs/diagrams/entrega-3/`.
 
