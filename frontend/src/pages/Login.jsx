@@ -37,6 +37,7 @@ function PendingRentNote({ signup = false }) {
 function LocalLogin({ auth, onDone }) {
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
+  const [nameError, setNameError] = useState('')
   return (
     <>
       <h1>Entrar no Jogaí</h1>
@@ -46,13 +47,18 @@ function LocalLogin({ auth, onDone }) {
         className="login-form"
         onSubmit={(event) => {
           event.preventDefault()
+          if (!name.trim()) {
+            setNameError('Digite seu nome (não vale só espaços).')
+            return
+          }
           onDone(auth.loginLocal({ name, email }))
         }}
       >
         <label>
           <span>Seu nome</span>
-          <input value={name} onChange={(e) => setName(e.target.value)} required autoComplete="name" placeholder="Maria Eduarda" />
+          <input value={name} onChange={(e) => (setName(e.target.value), setNameError(''))} required autoComplete="name" placeholder="Maria Eduarda" />
         </label>
+        {nameError && <p className="form-error">{nameError}</p>}
         <label>
           <span>E-mail</span>
           <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="email" placeholder="voce@exemplo.com" />

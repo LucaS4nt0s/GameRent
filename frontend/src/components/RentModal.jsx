@@ -3,8 +3,8 @@ import GameImage from './BoxCover.jsx'
 import { Icon } from './Brand.jsx'
 import { brl, displayTitle, km, ownerShort } from '../utils/format.js'
 
-export default function RentModal({ game, user, busy, onClose, onConfirm }) {
-  const [days, setDays] = useState(2)
+export default function RentModal({ game, user, busy, initialDays = 2, inCart = false, onClose, onConfirm, onAddToCart }) {
+  const [days, setDays] = useState(() => Math.min(30, Math.max(1, Number(initialDays) || 2)))
   const title = displayTitle(game.title)
 
   useEffect(() => {
@@ -57,6 +57,11 @@ export default function RentModal({ game, user, busy, onClose, onConfirm }) {
           <button className="btn btn-brick wide" type="button" disabled={busy} onClick={() => onConfirm(days)}>
             {busy ? 'Reservando…' : user ? 'Confirmar aluguel' : 'Entrar para alugar'}
           </button>
+          {onAddToCart && (
+            <button className="btn btn-line wide" type="button" disabled={busy || inCart} onClick={() => onAddToCart(days)}>
+              {inCart ? 'Já está no carrinho' : 'Adicionar ao carrinho'}
+            </button>
+          )}
           {user && <p className="fine">A reserva fica no nome de {user.name} ({user.email}).</p>}
         </div>
       </div>

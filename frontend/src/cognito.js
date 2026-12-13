@@ -161,6 +161,17 @@ export const cognito = {
     return call('ConfirmForgotPassword', { ClientId: CLIENT_ID, Username: email, ConfirmationCode: code, Password: password })
   },
 
+  // Troca de senha de quem está logado (exige o access_token da sessão)
+  async changePassword(accessToken, previousPassword, proposedPassword) {
+    try {
+      await call('ChangePassword', { AccessToken: accessToken, PreviousPassword: previousPassword, ProposedPassword: proposedPassword })
+    } catch (err) {
+      // Aqui NotAuthorizedException quer dizer senha atual errada (ou sessão revogada)
+      if (err.type === 'NotAuthorizedException') throw new CognitoError('WrongPassword', 'Senha atual incorreta.')
+      throw err
+    }
+  },
+
   // Encerra a sessão em todos os aparelhos (invalida o refresh token). Melhor esforço.
   signOut(accessToken) {
     return call('GlobalSignOut', { AccessToken: accessToken }).catch(() => {})

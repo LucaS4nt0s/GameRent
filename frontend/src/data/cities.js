@@ -66,27 +66,6 @@ export const CITIES = [
 
 export const DEFAULT_CITY = CITIES[0]
 
-const norm = (text) =>
-  String(text)
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
-    .toLowerCase()
-    .trim()
-
-export function searchCities(query, limit = 6) {
-  const q = norm(query).replace(/,.*$/, '')
-  if (!q) return []
-  return CITIES.filter((city) => {
-    const n = norm(city.name)
-    return n.startsWith(q) || n.includes(` ${q}`)
-  }).slice(0, limit)
-}
-
-export function findCity(query) {
-  const q = norm(query).replace(/,.*$/, '')
-  return CITIES.find((city) => norm(city.name) === q) || searchCities(query, 1)[0] || null
-}
-
 function distanceKm(aLat, aLon, bLat, bLon) {
   const rad = Math.PI / 180
   const dLat = (bLat - aLat) * rad

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api.js'
 import { STATUS_LABEL, brl } from '../utils/format.js'
 import AdminLab from './AdminLab.jsx'
+import SagaLab from './SagaLab.jsx'
 
 /*
  * Área do administrador: o Laboratório de Sistemas Distribuídos da apresentação.
@@ -13,6 +14,7 @@ const TABS = [
   ['discovery', 'Service discovery'],
   ['bench', 'Forte × Eventual'],
   ['acervo', 'Acervo (técnico)'],
+  ['saga', 'Saga do carrinho'],
   ['entrega4', 'Entrega 4: falhas & segurança'],
 ]
 
@@ -30,13 +32,20 @@ export default function Admin({ notify }) {
   const [consistency, setConsistency] = useState('strong')
   const [games, setGames] = useState([])
   const [meta, setMeta] = useState(null)
+  const [gamesState, setGamesState] = useState('loading') // 'loading' | 'ok' | mensagem de erro
   const [health, setHealth] = useState({ catalog: null, rental: null })
 
   async function loadGames(mode = consistency) {
-    const data = await api.catalog.listGames({ consistency: mode })
-    setGames(data.items)
-    setMeta(data.meta)
-    return data
+    try {
+      const data = await api.catalog.listGames({ consistency: mode })
+      setGames(data.items)
+      setMeta(data.meta)
+      setGamesState('ok')
+      return data
+    } catch (err) {
+      setGamesState(err.message || 'Falha ao consultar o catálogo.')
+      throw err
+    }
   }
 
   useEffect(() => {
@@ -90,7 +99,8 @@ export default function Admin({ notify }) {
       {tab === 'sim' && <Simulator games={games} reload={loadGames} notify={notify} />}
       {tab === 'discovery' && <Discovery />}
       {tab === 'bench' && <Benchmark notify={notify} />}
-      {tab === 'acervo' && <Inventory games={games} meta={meta} reload={loadGames} notify={notify} />}
+      {tab === 'acervo' && <Inventory games={games} meta={meta} state={gamesState} reload={loadGames} notify={notify} />}
+      {tab === 'saga' && <SagaLab games={games} reload={loadGames} notify={notify} />}
       {tab === 'entrega4' && (
         <section aria-label="Laboratório Entrega 4 — Tolerância a Falhas & Segurança">
           <h2 className="lab-title">Laboratório Entrega 4 — Tolerância a Falhas &amp; Segurança</h2>
@@ -195,7 +205,10 @@ function Simulator({ games, reload, notify }) {
             <span className="tagc lose">409</span> requisições que chegaram com o jogo já reservado: o catálogo recusa sem criar locação.
           </li>
           <li>O relógio de Lamport de cada resposta mostra a ordem causal dos eventos entre os serviços.</li>
-          <li>Para repetir, devolva a locação vencedora em Minha conta ou escolha outro jogo disponível.</li>
+          <li>
+            Para repetir, encerre a locação vencedora na aba <b>Acervo (técnico)</b> (ela fica no nome de um simuladorN@gamerent.test, por isso não aparece
+            em Minha conta) ou escolha outro jogo disponível.
+          </li>
         </ul>
       </div>
     </div>
@@ -343,30 +356,42 @@ function Benchmark({ notify }) {
   )
 }
 
-function Inventory({ games, meta, reload, notify }) {
+function Inventory({ games, meta, state, reload, notify }) {
+  const [busy, setBusy] = useState('')
+
   async function toggle(game) {
+    if (busy) return
     const next = game.status === 'MAINTENANCE' ? 'AVAILABLE' : 'MAINTENANCE'
+    setBusy(String(game.id))
     try {
       const data = await api.catalog.updateStatus(game.id, next)
       notify(`Status de "${data.title}" alterado para ${STATUS_LABEL[data.status]} (v${data.version}).`)
-      await reload()
+      await reload().catch(() => {})
     } catch (err) {
       notify(err.message, 'error')
+    } finally {
+      setBusy('')
     }
   }
   async function endRental(game) {
+    if (busy) return
     if (!game.current_rental_id) {
-      notify('Esse jogo está alugado, mas o catálogo não informa qual locação. Use a liberação forçada.', 'error')
+      notify('O catálogo não informou qual locação está ativa neste jogo (o campo só aparece para administradores logados). Atualize e tente de novo.', 'error')
       return
     }
+    setBusy(String(game.id))
     try {
       await api.rental.returnRental(game.current_rental_id)
       notify(`Locação de "${game.title}" encerrada e jogo liberado.`)
-      await reload()
+      await reload().catch(() => {})
     } catch (err) {
       notify(err.message, 'error')
+    } finally {
+      setBusy('')
     }
   }
+  const loading = state === 'loading' && games.length === 0
+  const failed = state !== 'loading' && state !== 'ok'
   return (
     <div className="panel">
       {meta && (
@@ -374,52 +399,67 @@ function Inventory({ games, meta, reload, notify }) {
           consistência {modeLabel(meta.consistency_mode)} · leitura {meta.db_read_latency_ms ?? '—'} ms · served_by_node {meta.served_by_node || '—'} · Lamport {meta.lamport_clock ?? '—'}
         </p>
       )}
-      <div className="table-wrap">
-        <table className="tech">
-          <thead>
-            <tr>
-              <th>Jogo</th>
-              <th>URN</th>
-              <th>Dono</th>
-              <th>Preço</th>
-              <th>Status</th>
-              <th>v</th>
-              <th>Lamport</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {games.map((g) => (
-              <tr key={g.id}>
-                <td>
-                  #{g.id} {g.title}
-                </td>
-                <td className="mono">{g.urn}</td>
-                <td>
-                  {g.owner_name} <span className="mono muted">{g.owner_id}</span>
-                </td>
-                <td>{brl(g.price_per_day)}</td>
-                <td>
-                  <span className={`st ${g.status}`}>{STATUS_LABEL[g.status]}</span>
-                </td>
-                <td className="mono">{g.version}</td>
-                <td className="mono">{g.lamport_clock}</td>
-                <td>
-                  {g.status === 'RENTED' ? (
-                    <button type="button" className="link-btn" onClick={() => endRental(g)}>
-                      Encerrar locação
-                    </button>
-                  ) : (
-                    <button type="button" className="link-btn" onClick={() => toggle(g)}>
-                      {g.status === 'MAINTENANCE' ? 'Liberar' : 'Manutenção'}
-                    </button>
-                  )}
-                </td>
+      {failed && (
+        <p className="form-error" role="alert">
+          Não foi possível atualizar o acervo: {state}{' '}
+          <button type="button" className="link-btn" onClick={() => reload().catch(() => {})}>
+            Tentar novamente
+          </button>
+        </p>
+      )}
+      {loading && <p className="muted">Carregando acervo…</p>}
+      {!loading && !failed && games.length === 0 && <p className="muted">Nenhum jogo cadastrado no catálogo.</p>}
+      {games.length > 0 && (
+        <div className="table-wrap">
+          <table className="tech">
+            <thead>
+              <tr>
+                <th>Jogo</th>
+                <th>URN</th>
+                <th>Dono</th>
+                <th>Preço</th>
+                <th>Status</th>
+                <th>v</th>
+                <th>Lamport</th>
+                <th />
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {games.map((g) => {
+                const working = busy === String(g.id)
+                return (
+                  <tr key={g.id}>
+                    <td>
+                      #{g.id} {g.title}
+                    </td>
+                    <td className="mono">{g.urn}</td>
+                    <td>
+                      {g.owner_name} <span className="mono muted">{g.owner_id}</span>
+                    </td>
+                    <td>{brl(g.price_per_day)}</td>
+                    <td>
+                      <span className={`st ${g.status}`}>{STATUS_LABEL[g.status]}</span>
+                    </td>
+                    <td className="mono">{g.version}</td>
+                    <td className="mono">{g.lamport_clock}</td>
+                    <td>
+                      {g.status === 'RENTED' ? (
+                        <button type="button" className="link-btn" disabled={Boolean(busy)} onClick={() => endRental(g)}>
+                          {working ? 'Encerrando…' : 'Encerrar locação'}
+                        </button>
+                      ) : (
+                        <button type="button" className="link-btn" disabled={Boolean(busy)} onClick={() => toggle(g)}>
+                          {working ? 'Salvando…' : g.status === 'MAINTENANCE' ? 'Liberar' : 'Manutenção'}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }
