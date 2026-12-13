@@ -106,7 +106,14 @@ class _GameBase(BaseModel):
     uf: str = ""
     max_radius_km: float = 15.0
     image_url: Optional[str] = None
+    average_rating: Optional[float] = None
+    reviews_count: int = 0
     updated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+    @field_validator("reviews_count", mode="before")
+    @classmethod
+    def _none_reviews_count_to_zero(cls, v):
+        return 0 if v is None else int(v)
 
     @field_validator("city", "uf", mode="before")
     @classmethod
@@ -171,6 +178,24 @@ class CepLocationResponse(BaseModel):
 
 class StatusUpdatePayload(BaseModel):
     status: GameStatus
+
+
+class ReviewCreateInternalRequest(BaseModel):
+    rental_id: SafeStr = Field(..., min_length=1, max_length=128)
+    reviewer_name: SafeStr = Field(..., min_length=1, max_length=100)
+    rating: int = Field(..., ge=1, le=5)
+    comment: Optional[SafeText] = Field(None, max_length=500)
+    lamport_clock: Optional[int] = Field(None, ge=0)
+
+
+class ReviewPublicResponse(BaseModel):
+    review_id: str
+    game_id: int
+    rental_id: str
+    reviewer_name: str
+    rating: int
+    comment: Optional[str] = None
+    created_at: str
 
 
 class DNSResolutionInfo(BaseModel):

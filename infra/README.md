@@ -242,7 +242,7 @@ curl -sI http://localhost:8080/api/catalog/health | grep -i x-served-by-node
 ### 8.2 Rate limiting e cabeçalhos de segurança
 
 - `limit_req` por IP em `/api/`: 10 req/s com rajada de 20; escrita (`POST/PUT/PATCH/DELETE`) 2 req/s
-  com rajada de 5; no máximo 20 conexões simultâneas por IP. Excesso recebe **`429 Too Many Requests`**.
+  com rajada de 15; no máximo 20 conexões simultâneas por IP. Excesso recebe **`429 Too Many Requests`**.
 - Atrás do CloudFront o IP do visitante é o **último** valor do `X-Forwarded-For` (o CloudFront o acrescenta
   no fim); os valores do começo podem ser forjados e são ignorados.
 - `server_tokens off`, `client_max_body_size 64k` e timeouts curtos de leitura do corpo.

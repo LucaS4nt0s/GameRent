@@ -342,7 +342,7 @@ class CatalogClient:
 
     async def _send_and_wait(self, action: str, payload: dict) -> Dict[str, Any]:
         self._loop = asyncio.get_running_loop()
-        self._ensure_queues()
+        await asyncio.to_thread(self._ensure_queues)
         corr_id = str(uuid.uuid4())
         future = self._loop.create_future()
         with self._lock:
@@ -359,7 +359,8 @@ class CatalogClient:
         }
 
         try:
-            self.sqs.send_message(
+            await asyncio.to_thread(
+                self.sqs.send_message,
                 QueueUrl=self.req_queue_url,
                 MessageBody=json.dumps(msg_body),
             )
@@ -375,7 +376,7 @@ class CatalogClient:
                 self._pending.pop(corr_id, None)
 
         status_code = resp.get("status", 500)
-        if status_code == 200:
+        if status_code in (200, 201):
             data = resp.get("data", {})
             if "lamport_clock" in resp and "lamport_clock" not in data:
                 data["lamport_clock"] = resp["lamport_clock"]
@@ -532,33 +533,48 @@ class CatalogClient:
 
         return await self._execute_with_resilience(f"http:get_game:{game_id}", _call)
 
-    async def set_game_status(self, game_id: int, new_status: str, lamport_clock: Optional[int] = None) -> bool:
-        """
-        [DEPRECADO / LEGADO — Issue #9]: Atualização de status via PATCH /games/{id}/status.
-        Substituído pelo fluxo atômico S2S direto via reserve_game() e release_game() para eliminar
-        condições de corrida (double-booking). Mantido apenas para compatibilidade retroativa.
-        """
+    async def add_review(
+        self,
+        game_id: int,
+        rental_id: str,
+        reviewer_name: str,
+        rating: int,
+        comment: Optional[str] = None,
+        lamport_clock: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Persiste avaliação no catalog-service via SQS ou HTTP S2S."""
         clk = lamport_clock if lamport_clock is not None else get_lamport_time()
+        payload = {
+            "rental_id": rental_id,
+            "reviewer_name": reviewer_name,
+            "rating": int(rating),
+            "comment": comment,
+            "lamport_clock": clk,
+        }
         if self.use_sqs:
-            res = await self._send_and_wait("set_status", {
-                "game_id": game_id,
-                "status": new_status,
-                "lamport_clock": clk,
-            })
-            return res is not None
+            return await self._execute_with_resilience(
+                f"sqs:add_review:{game_id}",
+                lambda _attempt: self._send_and_wait("add_review", {"game_id": game_id, **payload}),
+            )
 
-        url = f"{self.base_url}/games/{game_id}/status"
-        await naming.resolve_async(self.base_url)
+        path = f"/games/{game_id}/reviews"
         headers = self._http_headers(clk, include_json=True)
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.patch(url, json={"status": new_status}, headers=headers)
-            if response.status_code == 200:
-                logger.info(f"Status do jogo {game_id} atualizado com sucesso no catálogo remoto.")
-                return True
+
+        async def _call(_attempt: int) -> Dict[str, Any]:
+            response = await self._http_request_with_failover("POST", path, headers=headers, json_body=payload)
+            if response.status_code in (200, 201):
+                data = response.json()
+                resp_clock = response.headers.get("X-Lamport-Clock")
+                if resp_clock and "lamport_clock" not in data:
+                    data["lamport_clock"] = int(resp_clock)
+                return data
+            elif response.status_code == 409:
+                err_detail = response.json().get("detail", "Esta locação já foi avaliada.")
+                raise GameConflictError(err_detail)
+            elif response.status_code == 404:
+                err_detail = response.json().get("detail", f"Jogo {game_id} não encontrado no catálogo.")
+                raise GameNotFoundError(err_detail)
             else:
-                logger.warning(f"Falha ao atualizar status no catálogo. Código: {response.status_code}")
-                return False
-        except httpx.RequestError as exc:
-            logger.error(f"Falha de rede na atualização de status em {url}: {exc}")
-            raise CatalogCommunicationError(f"Erro de comunicação ao atualizar catálogo: {exc}")
+                raise CatalogCommunicationError(f"Erro ao registrar avaliação no catálogo: {response.status_code}")
+
+        return await self._execute_with_resilience(f"http:add_review:{game_id}", _call)

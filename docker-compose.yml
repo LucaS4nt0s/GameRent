@@ -115,6 +115,7 @@ services:
       <<: *aws-env
       INSTANCE_ID: rental-1
       CATALOG_SERVICE_URL: http://catalog-service:8001
+      CATALOG_FALLBACK_URLS: http://catalog-service-2:8001
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=3)"]
       interval: 15s
@@ -143,6 +144,8 @@ services:
         VITE_COGNITO_REGION: ${AWS_REGION:-sa-east-1}
         VITE_COGNITO_CLIENT_ID: ${VITE_COGNITO_CLIENT_ID:-}
     container_name: gamerent-frontend
+    environment:
+      VITE_COGNITO_REGION: ${AWS_REGION:-sa-east-1}
     ports:
       # Na EC2 atrás do CloudFront use FRONTEND_PORT=80 (ver infra/README.md, "CloudFront")
       - "${FRONTEND_PORT:-8080}:80"

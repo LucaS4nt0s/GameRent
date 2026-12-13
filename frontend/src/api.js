@@ -72,6 +72,11 @@ const FIELD_LABEL = {
   city: 'Cidade',
   uf: 'UF',
   rental_days: 'Dias de aluguel',
+  rating: 'Nota',
+  comment: 'Comentário',
+  payment_method: 'Forma de pagamento',
+  items: 'Carrinho',
+  q: 'Busca',
 }
 
 function validationMessage(item) {
@@ -123,13 +128,14 @@ export const api = {
   catalog: {
     health: () => requestData(`${CATALOG}/health`),
     discovery: () => requestData(`${CATALOG}/discovery`),
-    listGames: async ({ consistency = 'strong', status, category, ownerId } = {}) => {
+    listGames: async ({ consistency = 'strong', status, category, ownerId, q } = {}) => {
       const response = await request(
         `${CATALOG}/games${query({
           consistency,
           status_filter: status,
           category,
           owner_id: ownerId,
+          q,
         })}`
       )
       const items = Array.isArray(response.body) ? response.body : []
@@ -146,13 +152,14 @@ export const api = {
       }
     },
     getGame: (id) => requestData(`${CATALOG}/games/${encodeURIComponent(id)}`),
-    nearby: async ({ lat, lon, maxKm = 10, consistency = 'strong' } = {}) => {
+    nearby: async ({ lat, lon, maxKm = 10, consistency = 'strong', q } = {}) => {
       const response = await request(
         `${CATALOG}/games/nearby${query({
           lat,
           lon,
           max_km: maxKm,
           consistency,
+          q,
         })}`
       )
       const items = Array.isArray(response.body) ? response.body : []
@@ -187,11 +194,13 @@ export const api = {
         body: JSON.stringify(payload),
       }),
     deleteGame: (id) => requestData(`${CATALOG}/games/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    // Avaliações públicas do jogo (sem e-mail de quem avaliou)
+    reviews: (id) => requestData(`${CATALOG}/games/${encodeURIComponent(id)}/reviews`),
   },
   locations: {
     // Todos os municípios do IBGE (com coordenadas) e consulta de CEP, servidos pelo catalog-service
     cities: () => requestData(`${CATALOG}/locations/cities`),
-    cep: (cep) => requestData(`${CATALOG}/locations/cep/${cep}`),
+    cep: (cep) => requestData(`${CATALOG}/locations/cep/${encodeURIComponent(cep)}`),
   },
   rental: {
     health: () => requestData(`${RENTAL}/health`),
@@ -235,7 +244,33 @@ export const api = {
       }
     },
     returnRental: (id) =>
-      requestData(`${RENTAL}/rentals/${id}/return`, { method: 'POST' }),
+      requestData(`${RENTAL}/rentals/${encodeURIComponent(id)}/return`, { method: 'POST' }),
+    cancelRental: (id) =>
+      requestData(`${RENTAL}/rentals/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
+    reviewRental: (id, { rating, comment }) =>
+      requestData(`${RENTAL}/rentals/${encodeURIComponent(id)}/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rating, comment: comment || null }),
+      }),
+    // Saga do carrinho: nunca lança erro HTTP, para a tela mostrar sucesso ou rollback com as etapas.
+    // Só falha de rede lança (aí a mesma idempotency_key pode ser reenviada sem duplicar reservas).
+    checkout: async (payload) => {
+      const res = await send(`${RENTAL}/rentals/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const body = await parseBody(res)
+      return {
+        ok: res.ok,
+        status: res.status,
+        body,
+        error: res.ok ? null : errorMessage(body, res.status),
+        meta: readMeta(res),
+      }
+    },
+    getSaga: (sagaId) => requestData(`${RENTAL}/rentals/sagas/${encodeURIComponent(sagaId)}`),
   },
 }
 

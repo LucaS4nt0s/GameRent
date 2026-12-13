@@ -75,6 +75,7 @@ docs/diagrams/*
 # Evidências da Entrega 3 são versionadas para os links do relatório funcionarem para todos
 !docs/diagrams/entrega-3/
 !docs/diagrams/entrega-4/
+!docs/diagrams/entrega-final/
 docs/*.png
 docs/*.jpg
 docs/*.jpeg

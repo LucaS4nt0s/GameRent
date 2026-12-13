@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './api.js'
 import { AuthProvider, useAuth } from './auth.jsx'
+import { useCart } from './cart.js'
 import { Icons } from './components/Brand.jsx'
+import CartDrawer from './components/CartDrawer.jsx'
+import ConfirmDialog from './components/ConfirmDialog.jsx'
 import Header from './components/Header.jsx'
 import RentModal from './components/RentModal.jsx'
 import { useUserLocation } from './utils/location.js'
@@ -29,6 +32,11 @@ function Shell() {
   const { user, logout } = useAuth()
   const loc = useUserLocation()
   const [renting, setRenting] = useState(null)
+  const [rentDays, setRentDays] = useState(2)
+  const cart = useCart()
+  const [cartOpen, setCartOpen] = useState(false)
+  const [confirm, setConfirm] = useState(null)
+  const [confirmBusy, setConfirmBusy] = useState(false)
   const [busy, setBusy] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
   const [myRentals, setMyRentals] = useState([])
@@ -68,39 +76,67 @@ function Shell() {
     }
   }, [user, refreshKey])
 
-  async function giveBack(rental) {
-    setReturning(rental.rental_id)
-    try {
-      await api.rental.returnRental(rental.rental_id)
-      notify(`Devolução de ${displayTitle(rental.game_title)} registrada. Obrigado!`)
-      setRefreshKey((k) => k + 1)
-    } catch (err) {
-      notify(err.message, 'error')
-    } finally {
-      setReturning('')
-    }
+  // Devolver não tem volta: pede confirmação antes de encerrar a locação
+  function giveBack(rental) {
+    const title = displayTitle(rental.game_title)
+    setConfirm({
+      title: `Devolver ${title}?`,
+      text: 'Confirme só depois de entregar o jogo para quem anunciou. A locação é encerrada e o jogo volta para o catálogo.',
+      action: 'Sim, devolver',
+      busyLabel: 'Devolvendo…',
+      run: async () => {
+        setConfirmBusy(true)
+        setReturning(rental.rental_id)
+        try {
+          await api.rental.returnRental(rental.rental_id)
+          notify(`Devolução de ${title} registrada. Obrigado!`)
+          setRefreshKey((k) => k + 1)
+          setConfirm(null)
+        } catch (err) {
+          notify(err.message, 'error')
+        } finally {
+          setConfirmBusy(false)
+          setReturning('')
+        }
+      },
+    })
   }
 
-  // Volta para o aluguel pendente depois do login, na mesma tela onde ele começou (catálogo ou #/jogo/:id)
+  // Volta para o aluguel pendente depois do login, na mesma tela onde ele começou (catálogo ou #/jogo/:id).
+  // Se a pessoa for para outra tela sem concluir, o aluguel pendente é descartado.
   useEffect(() => {
-    if (!user || path === '/entrar') return
+    if (path === '/entrar') return
     try {
       const pending = JSON.parse(sessionStorage.getItem('jogai.pendingRent') || 'null')
-      if (pending && (pending.from || '/').split('?')[0] === path) {
+      if (!pending) return
+      if ((pending.from || '/').split('?')[0] !== path) {
         sessionStorage.removeItem('jogai.pendingRent')
-        if (isOwner(pending.game, user)) notify('Esse anúncio é seu: não dá para alugar o próprio jogo.', 'error')
-        else setRenting(pending.game)
+        return
+      }
+      if (!user) return
+      sessionStorage.removeItem('jogai.pendingRent')
+      if (isOwner(pending.game, user)) notify('Esse anúncio é seu: não dá para alugar o próprio jogo.', 'error')
+      else {
+        setRentDays(Number(pending.days) || 2)
+        setRenting(pending.game)
       }
     } catch {
       // ignora
     }
   }, [user, path, notify])
 
-  // Sem login, guarda o jogo e manda para entrar ou criar conta; depois do login o aluguel continua daqui
-  function askLogin(game) {
+  // Anúncios do próprio usuário não ficam no carrinho (ex.: montou o carrinho antes de entrar)
+  useEffect(() => {
+    if (!user) return
+    cart.items.filter((item) => isOwner(item.game, user)).forEach((item) => cart.remove(item.game.id))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, cart.items])
+
+  // Sem login, guarda o jogo (e os dias escolhidos) e manda para entrar ou criar conta
+  function askLogin(game, days) {
     const from = here()
     try {
-      sessionStorage.setItem('jogai.pendingRent', JSON.stringify({ game, from }))
+      sessionStorage.setItem('jogai.pendingRent', JSON.stringify({ game, from, days }))
     } catch {
       // ignora
     }
@@ -116,14 +152,41 @@ function Shell() {
       notify('Esse anúncio é seu: gerencie em Meus jogos.', 'error')
       return
     }
+    setRentDays(2)
     setRenting(game)
+  }
+
+  function addToCart(game) {
+    if (isOwner(game, user)) {
+      notify('Esse anúncio é seu: não dá para alugar o próprio jogo.', 'error')
+      return
+    }
+    const reason = cart.add(game)
+    if (reason) notify(reason, 'error')
+    else notify(`${displayTitle(game.title)} entrou no carrinho.`)
+  }
+
+  function addRentingToCart(days) {
+    const game = renting
+    if (isOwner(game, user)) {
+      setRenting(null)
+      notify('Esse anúncio é seu: não dá para alugar o próprio jogo.', 'error')
+      return
+    }
+    const reason = cart.add(game, days)
+    if (reason) {
+      notify(reason, 'error')
+      return
+    }
+    setRenting(null)
+    notify(`${displayTitle(game.title)} entrou no carrinho por ${days} ${days === 1 ? 'dia' : 'dias'}.`)
   }
 
   async function confirmRent(days) {
     if (!user) {
       const game = renting
       setRenting(null)
-      askLogin(game)
+      askLogin(game, days)
       return
     }
     if (isOwner(renting, user)) {
@@ -171,6 +234,8 @@ function Shell() {
         onRent={startRent}
         onReturn={giveBack}
         returning={returning}
+        inCart={cart.has}
+        onAddToCart={addToCart}
       />
     )
   } else if (path === '/admin') {
@@ -198,6 +263,8 @@ function Shell() {
         myRentals={myRentals}
         onReturn={giveBack}
         returning={returning}
+        inCart={cart.has}
+        onAddToCart={addToCart}
       />
     )
   } else {
@@ -209,6 +276,8 @@ function Shell() {
       <Header
         user={user}
         withYou={myRentals.length}
+        cartCount={cart.items.length}
+        onCart={() => setCartOpen(true)}
         cityLabel={loc.needsChoice ? 'Escolha sua cidade' : loc.location.label}
         onLogout={() => {
           navigate('/')
@@ -217,7 +286,32 @@ function Shell() {
         variant={variant}
       />
       {page}
-      {renting && <RentModal game={renting} user={user} busy={busy} onClose={() => setRenting(null)} onConfirm={confirmRent} />}
+      {renting && (
+        <RentModal
+          game={renting}
+          user={user}
+          busy={busy}
+          initialDays={rentDays}
+          inCart={cart.has(renting.id)}
+          onClose={() => setRenting(null)}
+          onConfirm={confirmRent}
+          onAddToCart={addRentingToCart}
+        />
+      )}
+      {cartOpen && (
+        <CartDrawer
+          cart={cart}
+          user={user}
+          notify={notify}
+          onClose={() => setCartOpen(false)}
+          onDone={() => setRefreshKey((k) => k + 1)}
+          onLogin={() => {
+            setCartOpen(false)
+            navigate(loginPath())
+          }}
+        />
+      )}
+      <ConfirmDialog confirm={confirm} busy={confirmBusy} onClose={() => setConfirm(null)} />
       <div className="toasts" aria-live="polite">
         {toasts.map((t) => (
           <div key={t.id} className={`toast ${t.kind}`}>
