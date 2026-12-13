@@ -4,7 +4,7 @@ import { Icon } from './Brand.jsx'
 import { brl, displayTitle, km, ownerShort } from '../utils/format.js'
 import { isOwner } from '../utils/ownership.js'
 
-export default function GameCard({ game, user, featured = false, delay = 0, onRent, myRental, onReturn, returning = '' }) {
+export default function GameCard({ game, user, featured = false, delay = 0, onRent, myRental, onReturn, returning = '', blocked = '', inCart, onAddToCart }) {
   const title = displayTitle(game.title)
   const available = game.status === 'AVAILABLE'
   const withMe = Boolean(myRental)
@@ -34,15 +34,56 @@ export default function GameCard({ game, user, featured = false, delay = 0, onRe
         <span className="meta">
           {game.category} · {mine ? 'anunciado por você' : `de ${ownerShort(game.owner_name)}`}
         </span>
+        <Rating game={game} />
         {featured && <p className="desc">{game.description}</p>}
         <div className="row">
           <span className="price">
             {brl(game.price_per_day)} <small>/dia</small>
           </span>
-          <RentAction game={game} user={user} mine={mine} myRental={myRental} onRent={onRent} onReturn={onReturn} returning={returning} />
+          <div className="row-actions">
+            <CartAction game={game} mine={mine} myRental={myRental} blocked={blocked} inCart={inCart} onAddToCart={onAddToCart} />
+            <RentAction game={game} user={user} mine={mine} myRental={myRental} onRent={onRent} onReturn={onReturn} returning={returning} blocked={blocked} />
+          </div>
         </div>
       </div>
     </Reveal>
+  )
+}
+
+// Nota média (1–5) e quantidade de avaliações; some enquanto o jogo não tem nenhuma
+export function Rating({ game, big = false }) {
+  const count = Number(game.reviews_count || 0)
+  if (!count || game.average_rating === null || game.average_rating === undefined) return null
+  const avg = Number(game.average_rating)
+  return (
+    <span className={`rating ${big ? 'big' : ''}`} aria-label={`Nota ${avg.toLocaleString('pt-BR', { maximumFractionDigits: 1 })} de 5, ${count} ${count === 1 ? 'avaliação' : 'avaliações'}`}>
+      <Icon id="star" />
+      <b>{avg.toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}</b>
+      <small>
+        ({count} {count === 1 ? 'avaliação' : 'avaliações'})
+      </small>
+    </span>
+  )
+}
+
+// Botão "adicionar ao carrinho": só para jogo disponível, que não é seu nem está com você
+export function CartAction({ game, mine, myRental, blocked = '', inCart, onAddToCart, big = false }) {
+  if (!onAddToCart || mine || myRental || game.status !== 'AVAILABLE') return null
+  const added = inCart?.(game.id)
+  const label = added ? 'No carrinho' : 'Adicionar ao carrinho'
+  if (big) {
+    return (
+      <button className="btn btn-line" type="button" disabled={added || Boolean(blocked)} onClick={() => onAddToCart(game)}>
+        <Icon id="bag" />
+        {label}
+      </button>
+    )
+  }
+  return (
+    <button className={`cart-add ${added ? 'added' : ''}`} type="button" disabled={added || Boolean(blocked)} onClick={() => onAddToCart(game)} aria-label={`${label}: ${displayTitle(game.title)}`} title={blocked || label}>
+      <Icon id="bag" />
+      {added && <span aria-hidden="true">✓</span>}
+    </button>
   )
 }
 

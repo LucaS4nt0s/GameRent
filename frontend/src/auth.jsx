@@ -178,6 +178,16 @@ export function AuthProvider({ children }) {
       forgotPassword: (email) => cognito.forgotPassword(email.trim().toLowerCase()),
       confirmForgotPassword: (email, code, password) => cognito.confirmForgotPassword(email.trim().toLowerCase(), code.trim(), password),
       refreshSession,
+      // Cognito: troca a senha. Renova a sessão antes se o access_token estiver perto de vencer.
+      async changePassword(previousPassword, proposedPassword) {
+        let current = userRef.current
+        if (!current || current.provider !== 'cognito') throw new Error('Troca de senha disponível só com login do Cognito.')
+        if (!current.accessToken || (current.expiresAt && current.expiresAt - Date.now() < 60 * 1000)) {
+          current = (await refreshSession()) || current
+        }
+        if (!current.accessToken) throw new Error('Sua sessão expirou. Entre de novo para trocar a senha.')
+        await cognito.changePassword(current.accessToken, previousPassword, proposedPassword)
+      },
       updateName(name) {
         const next = { ...userRef.current, name }
         apply(next)

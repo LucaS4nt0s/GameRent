@@ -10,13 +10,21 @@ import { navigate } from '../router.js'
 
 const POLL_MS = 5000
 
-export default function Home({ loc, user, onRent, refreshKey, myRentals = [], onReturn, returning = '' }) {
+export default function Home({ loc, user, onRent, refreshKey, myRentals = [], onReturn, returning = '', inCart, onAddToCart }) {
   const { location } = loc
   const [radius, setRadius] = useState(10)
   const [games, setGames] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [category, setCategory] = useState('Todos')
+  const [search, setSearch] = useState('')
+  const [q, setQ] = useState('')
+
+  // Busca por nome, descrição ou categoria: espera a pessoa parar de digitar antes de consultar
+  useEffect(() => {
+    const timer = setTimeout(() => setQ(search.trim()), 350)
+    return () => clearTimeout(timer)
+  }, [search])
 
   useEffect(() => {
     let stopped = false
@@ -28,7 +36,7 @@ export default function Home({ loc, user, onRent, refreshKey, myRentals = [], on
       }
       if (first) setLoading(true)
       try {
-        const data = await api.catalog.nearby({ lat: location.lat, lon: location.lon, maxKm: radius })
+        const data = await api.catalog.nearby({ lat: location.lat, lon: location.lon, maxKm: radius, q: q || undefined })
         if (!stopped) {
           // Jogos pausados (MAINTENANCE) nunca aparecem na vitrine; o dono os vê em Meus jogos
           setGames(data.items.filter((g) => g.status !== 'MAINTENANCE'))
@@ -46,7 +54,7 @@ export default function Home({ loc, user, onRent, refreshKey, myRentals = [], on
       stopped = true
       clearTimeout(timer)
     }
-  }, [location.lat, location.lon, radius, refreshKey])
+  }, [location.lat, location.lon, radius, refreshKey, q])
 
   const categories = useMemo(() => ['Todos', ...new Set(games.map((g) => g.category))], [games])
   // Disponíveis primeiro (mantendo a ordem por distância), para o destaque ser um jogo alugável
@@ -101,6 +109,17 @@ export default function Home({ loc, user, onRent, refreshKey, myRentals = [], on
               {loading ? 'Procurando jogos…' : needsChoice ? `Exemplo: ${available} ${available === 1 ? 'jogo disponível' : 'jogos disponíveis'} em São Paulo` : `${available} ${available === 1 ? 'jogo disponível' : 'jogos disponíveis'} ${city}`}
             </span>
             <h2>{needsChoice ? 'Escolha sua cidade para ver o que tem perto' : `Perto de você, até ${radius} km`}</h2>
+            <label className="q-search">
+              <span className="sr-only">Buscar jogo por nome</span>
+              <input
+                type="search"
+                value={search}
+                maxLength={100}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar por nome, tema ou categoria"
+                aria-label="Buscar jogo por nome, descrição ou categoria"
+              />
+            </label>
           </div>
           {categories.length > 2 && (
             <div className="filters" role="tablist" aria-label="Categoria">
@@ -116,9 +135,14 @@ export default function Home({ loc, user, onRent, refreshKey, myRentals = [], on
         {error && <p className="empty">{error}</p>}
         {!error && !loading && shown.length === 0 && (
           <div className="empty-state">
-            <h3>Nenhum jogo nesse raio ainda</h3>
-            <p>Aumente a distância ou tente outra cidade. Se você tem jogos parados, que tal ser o primeiro a anunciar por aqui?</p>
+            <h3>{q ? `Nada encontrado para "${q}"` : 'Nenhum jogo nesse raio ainda'}</h3>
+            <p>{q ? 'Tente outra palavra, aumente a distância ou limpe a busca.' : 'Aumente a distância ou tente outra cidade. Se você tem jogos parados, que tal ser o primeiro a anunciar por aqui?'}</p>
             <div className="empty-actions">
+              {q && (
+                <button className="btn btn-line" type="button" onClick={() => setSearch('')}>
+                  Limpar busca
+                </button>
+              )}
               {radius < 50 && (
                 <button className="btn btn-ink" type="button" onClick={() => setRadius(50)}>
                   Buscar até 50 km
@@ -150,6 +174,9 @@ export default function Home({ loc, user, onRent, refreshKey, myRentals = [], on
                 myRental={myRentals.find((r) => r.game_id === game.id)}
                 onReturn={onReturn}
                 returning={returning}
+                blocked={needsChoice ? 'Escolha sua cidade' : ''}
+                inCart={inCart}
+                onAddToCart={onAddToCart}
               />
             ))}
           </div>
