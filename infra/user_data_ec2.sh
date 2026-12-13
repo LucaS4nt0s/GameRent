@@ -30,7 +30,7 @@ fi
 
 # Produção exige o login Cognito e os segredos internos (ver infra/README.md).
 if [ ! -f /opt/gamerent/.env ]; then
-  echo "ERRO: crie /opt/gamerent/.env (modelo em .env.example) com VITE_COGNITO_REDIRECT_URI e CORS_ORIGINS." >&2
+  echo "ERRO: crie /opt/gamerent/.env (modelo em .env.example) com CORS_ORIGINS." >&2
   echo "SERVICE_TOKEN, ADMIN_TOKEN e os IDs do Cognito vêm do SSM (infra/setup_ssm_secrets.sh)." >&2
   echo "O Docker está pronto; depois rode o docker compose manualmente." >&2
   exit 1
