@@ -390,6 +390,17 @@ Prints coletados na AWS depois do deploy final da `main` (issue #75), em
 | Alarmes do CloudWatch (CPU, status check, auto-recover e DLQ)     | `ef-05-cloudwatch-alarmes.png`            |
 | Distribuição do CloudFront                                        | `ef-06-cloudfront.png`                    |
 
+**Segredos no SSM Parameter Store.** `ADMIN_TOKEN` e `SERVICE_TOKEN` como `SecureString` (KMS); os IDs
+do Cognito ficam como `String` por serem públicos. O console mostra só nomes e tipos:
+
+![SSM Parameter Store — /gamerent/prod](diagrams/entrega-final/ef-04-ssm-parameter-store.png)
+
+**Alarmes do CloudWatch** criados com `infra/setup_cloudwatch.sh` em 13/12/2026: CPU alta, status
+check, auto-recover da EC2 e mensagens na DLQ, todos em `OK` e com aviso por e-mail pelo tópico SNS
+`gamerent-alertas`:
+
+![CloudWatch — alarmes do GameRent](diagrams/entrega-final/ef-05-cloudwatch-alarmes.png)
+
 As evidências de nomeação, IAM e DynamoDB da Entrega 3 continuam válidas e estão em
 `docs/diagrams/entrega-3/`.
 
@@ -399,6 +410,8 @@ As evidências de nomeação, IAM e DynamoDB da Entrega 3 continuam válidas e e
 
 - **Instância única:** uma falha de zona de disponibilidade derruba o sistema. O próximo passo é um
   Auto Scaling Group com duas instâncias atrás de um balanceador.
+- **IP público da EC2 muda ao reiniciar:** sem IP elástico, o CloudFront precisa ser reapontado
+  depois de cada parada da instância. Associar um IP elástico (ou usar um ALB como origem) resolve.
 - **Relógio de Lamport em memória:** recomeça a cada deploy. A ordem causal vale dentro de cada
   execução e o valor gravado em cada item fica como registro.
 - **Lamport não detecta concorrência:** para isso seriam necessários relógios vetoriais.
