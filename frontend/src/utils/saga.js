@@ -4,6 +4,7 @@ export const SAGA_STATUS_LABEL = {
   COMPLETED: 'Concluída',
   COMPENSATED: 'Compensada (rollback)',
   FAILED_COMPENSATION: 'Falha na compensação',
+  STARTED: 'Em andamento',
 }
 
 const ACTION_LABEL = {

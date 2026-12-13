@@ -55,6 +55,21 @@ export default function CartDrawer({ cart, user, onClose, onLogin, onDone, notif
         renter_name: user.name,
         renter_email: user.email,
       })
+      const body = res.body && typeof res.body === 'object' ? res.body : {}
+      // O mesmo pedido ainda está em andamento no servidor (ex.: nova tentativa depois de uma queda
+      // de rede). Mantém a chave: a próxima tentativa devolve o resultado dele, sem cobrar duas vezes.
+      if (!res.ok && body.status === 'STARTED') {
+        setResult({
+          kind: 'fail',
+          status: 'STARTED',
+          message: 'Seu pedido ainda está sendo processado.',
+          released: [],
+          stuck: false,
+          dropped: '',
+          sagaId: body.saga_id,
+        })
+        return
+      }
       keyRef.current = null
       if (res.ok) {
         setResult({ kind: 'ok', saga: res.body })
@@ -63,7 +78,6 @@ export default function CartDrawer({ cart, user, onClose, onLogin, onDone, notif
         navigate('/conta')
         return
       }
-      const body = res.body && typeof res.body === 'object' ? res.body : {}
       const failedId = body.failed_game_id
       const failedItem = items.find((item) => String(item.game.id) === String(failedId))
       const failedTitle = failedItem ? displayTitle(failedItem.game.title) : ''
@@ -118,7 +132,10 @@ export default function CartDrawer({ cart, user, onClose, onLogin, onDone, notif
                       {result.released.join(', ')}.
                     </p>
                   )}
-                  {result.released.length === 0 && result.status !== 'REDE' && <p>Nada foi cobrado e nenhum jogo ficou reservado.</p>}
+                  {result.status === 'STARTED' && (
+                    <p>Aguarde alguns segundos e toque em Tentar de novo: se o pedido já tiver terminado, você vê o comprovante, sem cobrança duplicada. Ele também aparece em Minhas locações.</p>
+                  )}
+                  {result.released.length === 0 && !['REDE', 'STARTED'].includes(result.status) && <p>Nada foi cobrado e nenhum jogo ficou reservado.</p>}
                   {result.stuck && <p>Um jogo não pôde ser liberado agora; o administrador foi avisado pelos logs.</p>}
                   {result.dropped && <p>Tiramos {result.dropped} do carrinho. Os outros jogos continuam aqui para você tentar de novo.</p>}
                   {result.sagaId && <small className="mono">pedido {String(result.sagaId).slice(0, 8)}</small>}
