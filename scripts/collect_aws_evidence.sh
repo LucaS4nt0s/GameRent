@@ -32,8 +32,9 @@ mkdir -p "$(dirname "$OUT_FILE")"
   echo
   echo "=== [2] BALANCEAMENTO MULTI-RÉPLICA (X-Served-By-Node + X-Lamport-Clock) ==="
   for i in 1 2 3 4 5 6; do
-    NODE=$(curl -sI "$SITE_URL/api/catalog/health" | grep -i x-served-by-node | awk '{print $2}' | tr -d '\r')
-    CLK=$(curl -sI "$SITE_URL/api/catalog/health" | grep -i x-lamport-clock | awk '{print $2}' | tr -d '\r')
+    HDRS=$(curl -sD - -o /dev/null "$SITE_URL/api/catalog/health")
+    NODE=$(echo "$HDRS" | grep -i x-served-by-node | awk '{print $2}' | tr -d '\r')
+    CLK=$(echo "$HDRS" | grep -i x-lamport-clock | awk '{print $2}' | tr -d '\r')
     echo "  Req #$i -> node=${NODE:-N/A} lamport=${CLK:-N/A}"
   done
 

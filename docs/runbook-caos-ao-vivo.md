@@ -31,7 +31,7 @@ Comprovar balanceamento alternando entre `catalog-1` e `catalog-2` pelo cabeçal
 
 ```bash
 for i in 1 2 3 4; do
-  curl -sI "$SITE_URL/api/catalog/health" | grep -iE 'HTTP/|x-served-by-node|x-lamport-clock'
+  curl -sD - -o /dev/null "$SITE_URL/api/catalog/health" | grep -iE 'HTTP/|x-served-by-node|x-lamport-clock'
 done
 ```
 
@@ -44,7 +44,7 @@ Iniciar um loop contínuo de requisições de leitura em background enquanto der
 ```bash
 (for i in $(seq 1 25); do
   CODE=$(curl -s -o /dev/null -w '%{http_code}' "$SITE_URL/api/catalog/games")
-  NODE=$(curl -sI "$SITE_URL/api/catalog/health" | grep -i x-served-by-node | awk '{print $2}' | tr -d '\r')
+  NODE=$(curl -sD - -o /dev/null "$SITE_URL/api/catalog/health" | grep -i x-served-by-node | awk '{print $2}' | tr -d '\r')
   echo "[$i] HTTP=$CODE node=$NODE"
   sleep 0.4
 done) &
@@ -85,7 +85,7 @@ sleep 10
 docker compose -f docker-compose.yml -f docker-compose.aws.yml ps
 
 for i in 1 2 3 4; do
-  curl -sI "$SITE_URL/api/catalog/health" | grep -i x-served-by-node
+  curl -sD - -o /dev/null "$SITE_URL/api/catalog/health" | grep -i x-served-by-node
 done
 ```
 
