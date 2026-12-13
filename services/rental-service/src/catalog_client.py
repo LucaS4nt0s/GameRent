@@ -375,7 +375,7 @@ class CatalogClient:
                 self._pending.pop(corr_id, None)
 
         status_code = resp.get("status", 500)
-        if status_code == 200:
+        if status_code in (200, 201):
             data = resp.get("data", {})
             if "lamport_clock" in resp and "lamport_clock" not in data:
                 data["lamport_clock"] = resp["lamport_clock"]
@@ -531,6 +531,52 @@ class CatalogClient:
                 raise CatalogCommunicationError(f"Erro ao consultar catálogo: {response.status_code}")
 
         return await self._execute_with_resilience(f"http:get_game:{game_id}", _call)
+
+    async def add_review(
+        self,
+        game_id: int,
+        rental_id: str,
+        reviewer_name: str,
+        rating: int,
+        comment: Optional[str] = None,
+        lamport_clock: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Persiste avaliação no catalog-service via SQS ou HTTP S2S."""
+        clk = lamport_clock if lamport_clock is not None else get_lamport_time()
+        payload = {
+            "rental_id": rental_id,
+            "reviewer_name": reviewer_name,
+            "rating": int(rating),
+            "comment": comment,
+            "lamport_clock": clk,
+        }
+        if self.use_sqs:
+            return await self._execute_with_resilience(
+                f"sqs:add_review:{game_id}",
+                lambda _attempt: self._send_and_wait("add_review", {"game_id": game_id, **payload}),
+            )
+
+        path = f"/games/{game_id}/reviews"
+        headers = self._http_headers(clk, include_json=True)
+
+        async def _call(_attempt: int) -> Dict[str, Any]:
+            response = await self._http_request_with_failover("POST", path, headers=headers, json_body=payload)
+            if response.status_code in (200, 201):
+                data = response.json()
+                resp_clock = response.headers.get("X-Lamport-Clock")
+                if resp_clock and "lamport_clock" not in data:
+                    data["lamport_clock"] = int(resp_clock)
+                return data
+            elif response.status_code == 409:
+                err_detail = response.json().get("detail", "Esta locação já foi avaliada.")
+                raise GameConflictError(err_detail)
+            elif response.status_code == 404:
+                err_detail = response.json().get("detail", f"Jogo {game_id} não encontrado no catálogo.")
+                raise GameNotFoundError(err_detail)
+            else:
+                raise CatalogCommunicationError(f"Erro ao registrar avaliação no catálogo: {response.status_code}")
+
+        return await self._execute_with_resilience(f"http:add_review:{game_id}", _call)
 
     async def set_game_status(self, game_id: int, new_status: str, lamport_clock: Optional[int] = None) -> bool:
         """

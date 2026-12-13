@@ -33,6 +33,7 @@ from models import Game, GameStatus
 logger = logging.getLogger("catalog-service.database")
 
 GAMES_TABLE_NAME = os.getenv("GAMES_TABLE_NAME", "gamerent_games")
+REVIEWS_TABLE_NAME = os.getenv("REVIEWS_TABLE_NAME", "gamerent_reviews")
 AWS_REGION = os.getenv("AWS_REGION", "sa-east-1")
 DYNAMODB_ENDPOINT_URL = os.getenv("DYNAMODB_ENDPOINT_URL") or None
 # USE_DYNAMODB força o uso do DynamoDB real da AWS mesmo sem endpoint explícito.
@@ -189,10 +190,20 @@ def _scan_all(table, **kwargs) -> list[dict]:
 def _to_game_item(game: Game) -> dict:
     """Serializa um objeto ``Game`` para um item válido do DynamoDB (Decimal, status como string)."""
     item = {**game.model_dump(), "status": game.status.value}
-    for k in ("price_per_day", "latitude", "longitude", "max_radius_km"):
+    for k in ("price_per_day", "latitude", "longitude", "max_radius_km", "average_rating"):
         if k in item and item[k] is not None:
             item[k] = Decimal(str(item[k]))
     return {k: v for k, v in item.items() if v is not None}
+
+
+def _from_review_item(item: dict) -> dict:
+    out = dict(item)
+    for k in ("game_id", "rating"):
+        if k in out and out[k] is not None:
+            out[k] = int(out[k])
+    if "comment" not in out:
+        out["comment"] = None
+    return out
 
 
 # ------------------------------------------------------------------- repository
@@ -204,6 +215,7 @@ class GamesRepository:
     def __init__(self, seed_games: Optional[Iterable[Game]] = None):
         self._seed_games = list(seed_games or [])
         self._table = None
+        self._reviews_table = None
         self._enabled = USE_DYNAMODB or bool(DYNAMODB_ENDPOINT_URL)
 
     # -- ciclo de vida ----------------------------------------------------
@@ -229,6 +241,36 @@ class GamesRepository:
     @property
     def connected(self) -> bool:
         return self.table is not None
+
+    @property
+    def reviews_table(self):
+        """Tabela DynamoDB de avaliações (lazy). ``None`` se o banco estiver indisponível."""
+        if not self._enabled or not self.connected:
+            return None
+        if self._reviews_table is None:
+            try:
+                ddb = self._build_resource()
+                try:
+                    if REVIEWS_TABLE_NAME in [t.name for t in ddb.tables.all()]:
+                        tbl = ddb.Table(REVIEWS_TABLE_NAME)
+                    else:
+                        tbl = ddb.create_table(
+                            TableName=REVIEWS_TABLE_NAME,
+                            KeySchema=[{"AttributeName": "review_id", "KeyType": "HASH"}],
+                            AttributeDefinitions=[{"AttributeName": "review_id", "AttributeType": "S"}],
+                            BillingMode="PAY_PER_REQUEST",
+                        )
+                except ClientError as exc:
+                    if exc.response.get("Error", {}).get("Code") == "ResourceInUseException":
+                        tbl = ddb.Table(REVIEWS_TABLE_NAME)
+                    else:
+                        raise
+                tbl.wait_until_exists()
+                self._reviews_table = tbl
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Tabela de avaliações {REVIEWS_TABLE_NAME} indisponível: {exc}")
+                self._reviews_table = None
+        return self._reviews_table
 
     def _build_resource(self):
         import boto3
@@ -432,6 +474,47 @@ class GamesRepository:
             for it in _scan_all(self.table, ProjectionExpression="id")
             if "id" in it
         ]
+
+    # -- avaliações -------------------------------------------------------
+
+    def put_review(self, review: dict) -> None:
+        """Persiste uma avaliação única por review_id (= rental_id) em gamerent_reviews."""
+        tbl = self.reviews_table
+        if tbl is None:
+            return
+        item = {k: v for k, v in review.items() if v is not None}
+        try:
+            tbl.put_item(Item=item, ConditionExpression="attribute_not_exists(review_id)")
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise ConditionalCheckFailed("Avaliação já registrada para esta locação.") from exc
+            raise
+
+    def scan_reviews_by_game(self, game_id: int) -> list[dict]:
+        """Lista avaliações de um jogo específico em gamerent_reviews."""
+        tbl = self.reviews_table
+        if tbl is None:
+            return []
+        from boto3.dynamodb.conditions import Attr
+        items = _scan_all(tbl, FilterExpression=Attr("game_id").eq(game_id))
+        return [_from_review_item(it) for it in items]
+
+    def update_game_rating(self, game_id: int, average_rating: float, reviews_count: int, clock: int) -> None:
+        """Atualiza os agregados de avaliação (average_rating e reviews_count) no item do jogo."""
+        self._update_item(
+            {"id": game_id},
+            UpdateExpression=(
+                "SET average_rating = :avg, reviews_count = :cnt, "
+                "lamport_clock = :clk, updated_at = :now"
+            ),
+            ConditionExpression="attribute_exists(id)",
+            ExpressionAttributeValues={
+                ":avg": Decimal(str(average_rating)),
+                ":cnt": reviews_count,
+                ":clk": clock,
+                ":now": datetime.now(timezone.utc).isoformat(),
+            },
+        )
 
 
 # ------------------------------------------------------------------- singleton

@@ -26,6 +26,7 @@ from models import RentalStatus
 logger = logging.getLogger("rental-service.database")
 
 RENTALS_TABLE_NAME = os.getenv("RENTALS_TABLE_NAME", "gamerent_rentals")
+SAGAS_TABLE_NAME = os.getenv("SAGAS_TABLE_NAME", "gamerent_sagas")
 AWS_REGION = os.getenv("AWS_REGION", "sa-east-1")
 DYNAMODB_ENDPOINT_URL = os.getenv("DYNAMODB_ENDPOINT_URL") or None
 # USE_DYNAMODB força o uso do DynamoDB real da AWS mesmo sem endpoint explícito.
@@ -53,11 +54,43 @@ def _from_item(item: dict) -> dict:
             item[k] = int(item[k])
     if "returned_at" not in item:
         item["returned_at"] = None
+    if "cancelled_at" not in item:
+        item["cancelled_at"] = None
+    if "saga_id" not in item:
+        item["saga_id"] = None
+    if "payment_method" not in item:
+        item["payment_method"] = None
+    if "reviewed" not in item:
+        item["reviewed"] = False
+    else:
+        item["reviewed"] = bool(item["reviewed"])
     if not item.get("owner_id"):
         item["owner_id"] = ""
     if not item.get("owner_name"):
         item["owner_name"] = ""
     return item
+
+
+def _to_ddb_value(val):
+    if isinstance(val, float):
+        return Decimal(str(val))
+    if isinstance(val, RentalStatus):
+        return val.value
+    if isinstance(val, dict):
+        return {k: _to_ddb_value(v) for k, v in val.items() if v is not None}
+    if isinstance(val, list):
+        return [_to_ddb_value(v) for v in val]
+    return val
+
+
+def _from_ddb_value(val):
+    if isinstance(val, Decimal):
+        return int(val) if val == int(val) else float(val)
+    if isinstance(val, dict):
+        return {k: _from_ddb_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_from_ddb_value(v) for v in val]
+    return val
 
 
 def _scan_all(table, **kwargs) -> list[dict]:
@@ -80,6 +113,7 @@ class RentalsRepository:
 
     def __init__(self):
         self._table = None
+        self._sagas_table = None
         self._enabled = USE_DYNAMODB or bool(DYNAMODB_ENDPOINT_URL)
 
     # -- ciclo de vida ----------------------------------------------------
@@ -105,6 +139,36 @@ class RentalsRepository:
     @property
     def connected(self) -> bool:
         return self.table is not None
+
+    @property
+    def sagas_table(self):
+        """Tabela DynamoDB de Sagas (gamerent_sagas, lazy). ``None`` se indisponível."""
+        if not self._enabled or not self.connected:
+            return None
+        if self._sagas_table is None:
+            try:
+                ddb = self._build_resource()
+                try:
+                    if SAGAS_TABLE_NAME in [t.name for t in ddb.tables.all()]:
+                        tbl = ddb.Table(SAGAS_TABLE_NAME)
+                    else:
+                        tbl = ddb.create_table(
+                            TableName=SAGAS_TABLE_NAME,
+                            KeySchema=[{"AttributeName": "saga_id", "KeyType": "HASH"}],
+                            AttributeDefinitions=[{"AttributeName": "saga_id", "AttributeType": "S"}],
+                            BillingMode="PAY_PER_REQUEST",
+                        )
+                except ClientError as exc:
+                    if exc.response.get("Error", {}).get("Code") == "ResourceInUseException":
+                        tbl = ddb.Table(SAGAS_TABLE_NAME)
+                    else:
+                        raise
+                tbl.wait_until_exists()
+                self._sagas_table = tbl
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Tabela de sagas {SAGAS_TABLE_NAME} indisponível: {exc}")
+                self._sagas_table = None
+        return self._sagas_table
 
     def _build_resource(self):
         import boto3
@@ -187,6 +251,61 @@ class RentalsRepository:
             scan_kwargs["FilterExpression"] = filter_exp
         items = _scan_all(self.table, **scan_kwargs)
         return [_from_item(it) for it in items]
+
+    def count_rentals(self) -> int:
+        """Conta o total real de locações na tabela DynamoDB (paginado, Select='COUNT')."""
+        total = 0
+        kwargs = {"Select": "COUNT"}
+        while True:
+            resp = self.table.scan(**kwargs)
+            total += int(resp.get("Count", 0))
+            start_key = resp.get("LastEvaluatedKey")
+            if not start_key:
+                return total
+            kwargs["ExclusiveStartKey"] = start_key
+
+    # -- sagas (gamerent_sagas) -------------------------------------------
+
+    def put_saga(self, record: dict) -> None:
+        tbl = self.sagas_table
+        if tbl is None:
+            return
+        tbl.put_item(Item=_to_ddb_value(record))
+
+    def put_saga_if_absent(self, record: dict) -> bool:
+        """Grava a Saga atomicamente apenas se saga_id ainda não existir (trava de idempotência)."""
+        tbl = self.sagas_table
+        if tbl is None:
+            return True
+        try:
+            tbl.put_item(
+                Item=_to_ddb_value(record),
+                ConditionExpression="attribute_not_exists(saga_id)",
+            )
+            return True
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                return False
+            raise
+
+    def get_saga(self, saga_id: str) -> Optional[dict]:
+        tbl = self.sagas_table
+        if tbl is None:
+            return None
+        item = tbl.get_item(Key={"saga_id": saga_id}, ConsistentRead=True).get("Item")
+        return _from_ddb_value(item) if item else None
+
+    def find_saga_by_idempotency_key(self, idempotency_key: str, renter_email: str) -> Optional[dict]:
+        tbl = self.sagas_table
+        if tbl is None:
+            return None
+        from boto3.dynamodb.conditions import Attr
+        items = _scan_all(
+            tbl,
+            ConsistentRead=True,
+            FilterExpression=Attr("idempotency_key").eq(idempotency_key) & Attr("renter_email").eq(renter_email),
+        )
+        return _from_ddb_value(items[0]) if items else None
 
 
 # ------------------------------------------------------------------- singleton
