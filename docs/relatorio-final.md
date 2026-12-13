@@ -402,8 +402,10 @@ check, auto-recover da EC2 e mensagens na DLQ, todos em `OK` e com aviso por e-m
 ![CloudWatch — alarmes do GameRent](diagrams/entrega-final/ef-05-cloudwatch-alarmes.png)
 
 **CloudFront.** Distribuição `d3ny5ufkwoh9tp.cloudfront.net` habilitada, com origem na EC2 (Nginx na
-porta 8080). Em 13/12/2026 a origem foi reapontada para o novo endereço da instância, depois de um
-reinício que trocou o IP público (seção 8):
+porta 8080). Em 13/12/2026 encontramos a distribuição desligada e apontando para um IP antigo: um
+reinício da EC2 em 07/12 tinha trocado o IP público. A correção foi associar um **IP elástico** à
+instância e reapontar a origem do CloudFront para ele, de modo que novos reinícios não mudam mais o
+endereço:
 
 ![CloudFront — distribuição do Jogaí](diagrams/entrega-final/ef-06-cloudfront.png)
 
@@ -416,8 +418,6 @@ As evidências de nomeação, IAM e DynamoDB da Entrega 3 continuam válidas e e
 
 - **Instância única:** uma falha de zona de disponibilidade derruba o sistema. O próximo passo é um
   Auto Scaling Group com duas instâncias atrás de um balanceador.
-- **IP público da EC2 muda ao reiniciar:** sem IP elástico, o CloudFront precisa ser reapontado
-  depois de cada parada da instância. Associar um IP elástico (ou usar um ALB como origem) resolve.
 - **Relógio de Lamport em memória:** recomeça a cada deploy. A ordem causal vale dentro de cada
   execução e o valor gravado em cada item fica como registro.
 - **Lamport não detecta concorrência:** para isso seriam necessários relógios vetoriais.
