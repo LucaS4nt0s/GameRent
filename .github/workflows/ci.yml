@@ -56,6 +56,12 @@ jobs:
           RENTAL_RESPONSES_QUEUE_NAME: ci_e4_rental_responses
           CATALOG_DLQ_NAME: ci_e4_catalog_dlq
         run: python scripts/test_entrega4.py
+      - name: Fluxos Completos e Saga (Entrega Final)
+        env:
+          CATALOG_REQUESTS_QUEUE_NAME: ci_e5_catalog_requests
+          RENTAL_RESPONSES_QUEUE_NAME: ci_e5_rental_responses
+          CATALOG_DLQ_NAME: ci_e5_catalog_dlq
+        run: python scripts/test_fluxos_completos.py
 
   compose:
     name: Docker Compose (config)
