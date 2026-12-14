@@ -4,7 +4,7 @@ from typing import List, Optional
 from pydantic import BaseModel, Field, field_validator
 
 import naming
-from security_validators import SafeEmail, SafeStr, SafeText
+from security_validators import SafeEmail, SafeHttpsImageUrl, SafeStr, SafeText
 
 class RentalStatus(str, Enum):
     CONFIRMED = "CONFIRMED"
@@ -172,5 +172,42 @@ class ReviewResponse(BaseModel):
     rating: int
     comment: Optional[str] = None
     created_at: str
+
+
+class CartGameSnapshot(BaseModel):
+    id: int = Field(..., gt=0)
+    title: Optional[SafeStr] = Field(default=None, max_length=200)
+    category: Optional[SafeStr] = Field(default=None, max_length=80)
+    price_per_day: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    owner_id: Optional[SafeStr] = Field(default=None, max_length=128)
+    owner_name: Optional[SafeStr] = Field(default=None, max_length=120)
+    image_url: Optional[SafeHttpsImageUrl] = None
+    status: Optional[SafeStr] = Field(default=None, max_length=40)
+    distance_km: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    city: Optional[SafeStr] = Field(default=None, max_length=100)
+    uf: Optional[SafeStr] = Field(default=None, max_length=10)
+
+
+class CartItemPayload(BaseModel):
+    game: CartGameSnapshot
+    days: int = Field(..., ge=1, le=30)
+
+
+class CartUpdateRequest(BaseModel):
+    items: List[CartItemPayload] = Field(default_factory=list, max_length=10)
+
+    @field_validator("items")
+    @classmethod
+    def _no_duplicate_games(cls, v: List[CartItemPayload]) -> List[CartItemPayload]:
+        ids = [str(item.game.id) for item in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError("O carrinho não pode conter game_id duplicado.")
+        return v
+
+
+class CartResponse(BaseModel):
+    user_id: str
+    items: List[CartItemPayload] = Field(default_factory=list)
+    updated_at: Optional[str] = None
 
 

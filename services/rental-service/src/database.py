@@ -27,6 +27,7 @@ logger = logging.getLogger("rental-service.database")
 
 RENTALS_TABLE_NAME = os.getenv("RENTALS_TABLE_NAME", "gamerent_rentals")
 SAGAS_TABLE_NAME = os.getenv("SAGAS_TABLE_NAME", "gamerent_sagas")
+CARTS_TABLE_NAME = os.getenv("CARTS_TABLE_NAME", "gamerent_carts")
 AWS_REGION = os.getenv("AWS_REGION", "sa-east-1")
 DYNAMODB_ENDPOINT_URL = os.getenv("DYNAMODB_ENDPOINT_URL") or None
 # USE_DYNAMODB força o uso do DynamoDB real da AWS mesmo sem endpoint explícito.
@@ -114,6 +115,7 @@ class RentalsRepository:
     def __init__(self):
         self._table = None
         self._sagas_table = None
+        self._carts_table = None
         self._enabled = USE_DYNAMODB or bool(DYNAMODB_ENDPOINT_URL)
 
     # -- ciclo de vida ----------------------------------------------------
@@ -140,35 +142,48 @@ class RentalsRepository:
     def connected(self) -> bool:
         return self.table is not None
 
+    def _ensure_table(self, table_name: str, pk_name: str):
+        """Obtém ou cria uma tabela DynamoDB simples (PK string, PAY_PER_REQUEST)."""
+        try:
+            ddb = self._build_resource()
+            try:
+                if table_name in [t.name for t in ddb.tables.all()]:
+                    tbl = ddb.Table(table_name)
+                else:
+                    tbl = ddb.create_table(
+                        TableName=table_name,
+                        KeySchema=[{"AttributeName": pk_name, "KeyType": "HASH"}],
+                        AttributeDefinitions=[{"AttributeName": pk_name, "AttributeType": "S"}],
+                        BillingMode="PAY_PER_REQUEST",
+                    )
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") == "ResourceInUseException":
+                    tbl = ddb.Table(table_name)
+                else:
+                    raise
+            tbl.wait_until_exists()
+            return tbl
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Tabela {table_name} indisponível: {exc}")
+            return None
+
     @property
     def sagas_table(self):
         """Tabela DynamoDB de Sagas (gamerent_sagas, lazy). ``None`` se indisponível."""
         if not self._enabled or not self.connected:
             return None
         if self._sagas_table is None:
-            try:
-                ddb = self._build_resource()
-                try:
-                    if SAGAS_TABLE_NAME in [t.name for t in ddb.tables.all()]:
-                        tbl = ddb.Table(SAGAS_TABLE_NAME)
-                    else:
-                        tbl = ddb.create_table(
-                            TableName=SAGAS_TABLE_NAME,
-                            KeySchema=[{"AttributeName": "saga_id", "KeyType": "HASH"}],
-                            AttributeDefinitions=[{"AttributeName": "saga_id", "AttributeType": "S"}],
-                            BillingMode="PAY_PER_REQUEST",
-                        )
-                except ClientError as exc:
-                    if exc.response.get("Error", {}).get("Code") == "ResourceInUseException":
-                        tbl = ddb.Table(SAGAS_TABLE_NAME)
-                    else:
-                        raise
-                tbl.wait_until_exists()
-                self._sagas_table = tbl
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Tabela de sagas {SAGAS_TABLE_NAME} indisponível: {exc}")
-                self._sagas_table = None
+            self._sagas_table = self._ensure_table(SAGAS_TABLE_NAME, "saga_id")
         return self._sagas_table
+
+    @property
+    def carts_table(self):
+        """Tabela DynamoDB de carrinhos por conta (gamerent_carts, lazy). ``None`` se indisponível."""
+        if not self._enabled or not self.connected:
+            return None
+        if self._carts_table is None:
+            self._carts_table = self._ensure_table(CARTS_TABLE_NAME, "user_id")
+        return self._carts_table
 
     def _build_resource(self):
         import boto3
@@ -306,6 +321,27 @@ class RentalsRepository:
             FilterExpression=Attr("idempotency_key").eq(idempotency_key) & Attr("renter_email").eq(renter_email),
         )
         return _from_ddb_value(items[0]) if items else None
+
+    # -- carrinhos (gamerent_carts) ---------------------------------------
+
+    def get_cart(self, user_id: str) -> Optional[dict]:
+        tbl = self.carts_table
+        if tbl is None:
+            return None
+        item = tbl.get_item(Key={"user_id": user_id}, ConsistentRead=True).get("Item")
+        return _from_ddb_value(item) if item else None
+
+    def put_cart(self, user_id: str, items: list[dict], updated_at: str) -> None:
+        tbl = self.carts_table
+        if tbl is None:
+            return
+        tbl.put_item(Item=_to_ddb_value({"user_id": user_id, "items": items, "updated_at": updated_at}))
+
+    def delete_cart(self, user_id: str) -> None:
+        tbl = self.carts_table
+        if tbl is None:
+            return
+        tbl.delete_item(Key={"user_id": user_id})
 
 
 # ------------------------------------------------------------------- singleton

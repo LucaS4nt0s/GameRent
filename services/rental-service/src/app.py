@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import socket
@@ -10,6 +11,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from models import (
+    CartResponse,
+    CartUpdateRequest,
     CheckoutRequest,
     DiscoveryResponse,
     DNSResolutionInfo,
@@ -245,6 +248,65 @@ def _find_saga_by_idempotency_key(idempotency_key: str, renter_email: str) -> Op
         if s.get("idempotency_key") == idempotency_key and (s.get("renter_email") or "").lower() == renter_email.lower():
             return dict(s)
     return None
+
+
+CARTS_DB: Dict[str, dict] = {}
+_cart_lock = threading.Lock()
+
+
+def _resolve_cart_user_id(current_user: Optional[auth.User], user_id: Optional[str]) -> str:
+    if current_user is not None:
+        return current_user.sub
+    if not user_id or not user_id.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Informe user_id no modo local.")
+    return user_id.strip().lower()
+
+
+def _get_cart(user_id: str) -> dict:
+    if repository.carts_table is not None:
+        try:
+            item = repository.get_cart(user_id)
+            with _cart_lock:
+                if item:
+                    CARTS_DB[user_id] = item
+                    return dict(item)
+                CARTS_DB.pop(user_id, None)
+                return {"user_id": user_id, "items": [], "updated_at": None}
+        except Exception as exc:
+            logger.warning(f"Falha ao ler carrinho de {_log_safe(user_id)} no DynamoDB, usando cache: {exc}")
+    with _cart_lock:
+        cached = CARTS_DB.get(user_id)
+        return dict(cached) if cached else {"user_id": user_id, "items": [], "updated_at": None}
+
+
+def _save_cart(user_id: str, items: list[dict]) -> dict:
+    updated_at = datetime.now(timezone.utc).isoformat()
+    if not items:
+        _delete_cart(user_id, strict=True)
+        return {"user_id": user_id, "items": [], "updated_at": updated_at}
+    if repository.carts_table is not None:
+        try:
+            repository.put_cart(user_id, items, updated_at)
+        except Exception as exc:
+            logger.error(f"Falha ao persistir carrinho de {_log_safe(user_id)} no DynamoDB: {exc}")
+            if os.getenv("USE_DYNAMODB", "").lower() in ("1", "true", "yes"):
+                raise
+    record = {"user_id": user_id, "items": items, "updated_at": updated_at}
+    with _cart_lock:
+        CARTS_DB[user_id] = record
+    return dict(record)
+
+
+def _delete_cart(user_id: str, *, strict: bool = False) -> None:
+    if repository.carts_table is not None:
+        try:
+            repository.delete_cart(user_id)
+        except Exception as exc:
+            logger.warning(f"Falha ao limpar carrinho de {_log_safe(user_id)} no DynamoDB: {exc}")
+            if strict and os.getenv("USE_DYNAMODB", "").lower() in ("1", "true", "yes"):
+                raise
+    with _cart_lock:
+        CARTS_DB.pop(user_id, None)
 
 
 def _find_rentals(
@@ -974,9 +1036,32 @@ async def checkout_cart_saga(
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
     )
+    await asyncio.to_thread(_delete_cart, user.sub if user is not None else renter_email.lower())
     response.headers["X-Lamport-Clock"] = str(clock)
     logger.info(f"[SAGA={saga_id}] [LAMPORT={clock}] Checkout concluído com {len(created_rentals)} locação(ões), total=R$ {total_price:.2f}")
     return SagaResponse(**{**saga_record, "rentals": created_rentals})
+
+
+@app.get("/cart", response_model=CartResponse, tags=["Saga / Carrinho"])
+def get_cart(
+    user_id: Optional[SafeStr] = Query(default=None, max_length=128),
+    current_user: Optional[auth.User] = Depends(auth.require_user),
+):
+    """Retorna o carrinho sincronizado da conta autenticada."""
+    uid = _resolve_cart_user_id(current_user, user_id)
+    return CartResponse(**_get_cart(uid))
+
+
+@app.put("/cart", response_model=CartResponse, tags=["Saga / Carrinho"])
+def put_cart(
+    payload: CartUpdateRequest,
+    user_id: Optional[SafeStr] = Query(default=None, max_length=128),
+    current_user: Optional[auth.User] = Depends(auth.require_user),
+):
+    """Salva o carrinho da conta autenticada (lista vazia limpa o carrinho)."""
+    uid = _resolve_cart_user_id(current_user, user_id)
+    items = [item.model_dump() for item in payload.items]
+    return CartResponse(**_save_cart(uid, items))
 
 
 @app.get("/rentals/sagas/{saga_id}", response_model=SagaResponse, tags=["Saga / Carrinho"])

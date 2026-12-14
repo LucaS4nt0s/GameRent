@@ -255,6 +255,13 @@ export const api = {
       }),
     // Saga do carrinho: nunca lança erro HTTP, para a tela mostrar sucesso ou rollback com as etapas.
     // Só falha de rede lança (aí a mesma idempotency_key pode ser reenviada sem duplicar reservas).
+    getCart: (userId) => requestData(`${RENTAL}/cart${query({ user_id: userId })}`),
+    saveCart: (items, userId) =>
+      requestData(`${RENTAL}/cart${query({ user_id: userId })}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items }),
+      }),
     checkout: async (payload) => {
       const res = await send(`${RENTAL}/rentals/checkout`, {
         method: 'POST',
