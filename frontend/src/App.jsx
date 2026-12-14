@@ -127,10 +127,10 @@ function Shell() {
 
   // Anúncios do próprio usuário não ficam no carrinho (ex.: montou o carrinho antes de entrar)
   useEffect(() => {
-    if (!user) return
+    if (!user || !cart.synced) return
     cart.items.filter((item) => isOwner(item.game, user)).forEach((item) => cart.remove(item.game.id))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, cart.items])
+  }, [user, cart.synced, cart.items])
 
   // Sem login, guarda o jogo (e os dias escolhidos) e manda para entrar ou criar conta
   function askLogin(game, days) {

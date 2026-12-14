@@ -26,10 +26,13 @@ def test_cart_isolated_per_user_and_synced():
     assert len(client.get("/cart?user_id=alice@test.com").json()["items"]) == 1
     assert client.get("/cart?user_id=bob@test.com").json()["items"] == []
 
-    # Duplicado e campos inválidos/gigantes são rejeitados
+    # Duplicado e campos inválidos/gigantes são rejeitados; HTTPS com "--" é aceita
     assert client.put("/cart?user_id=alice@test.com", json={"items": [item, item]}).status_code == 422
     assert client.put("/cart?user_id=alice@test.com", json={"items": [{"game": {"id": 1, "title": "x" * 250}, "days": 2}]}).status_code == 422
     assert client.put("/cart?user_id=alice@test.com", json={"items": [{"game": {"id": 1, "title": "<script>x</script>"}, "days": 2}]}).status_code == 422
+    assert client.put("/cart?user_id=alice@test.com", json={"items": [{"game": {"id": "abc"}, "days": 2}]}).status_code == 422
+    assert client.put("/cart?user_id=alice@test.com", json={"items": [{"game": {"id": 1, "image_url": "http://169.254.169.254/latest"}, "days": 2}]}).status_code == 422
+    assert client.put("/cart?user_id=alice@test.com", json={"items": [{"game": {"id": 1, "image_url": "https://cdn.example.com/box--cover.jpg"}, "days": 2}]}).status_code == 200
 
     # Limpar carrinho
     assert client.put("/cart?user_id=alice@test.com", json={"items": []}).json()["items"] == []

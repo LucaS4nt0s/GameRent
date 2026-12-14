@@ -66,13 +66,14 @@ function write(key, items) {
 export function useCart(userId = null) {
   const key = cartKey(userId)
   const [items, setItems] = useState(() => read(key))
+  const [synced, setSynced] = useState(!userId)
   // Cópia síncrona do carrinho: vale mesmo com o localStorage bloqueado e entre
   // duas chamadas de add() feitas antes do React renderizar de novo
   const itemsRef = useRef(items)
   const keyRef = useRef(key)
   const userIdRef = useRef(userId)
   const versionRef = useRef(0)
-  const savingRef = useRef(false)
+  const savingRef = useRef(null)
   const dirtyRef = useRef(false)
   const syncingRef = useRef(false)
 
@@ -81,34 +82,36 @@ export function useCart(userId = null) {
     if (!userIdRef.current) return
     dirtyRef.current = true
     if (savingRef.current) return
-    savingRef.current = true
+    savingRef.current = userIdRef.current
     queueMicrotask(async () => {
       try {
         while (dirtyRef.current && userIdRef.current) {
           dirtyRef.current = false
           const uid = userIdRef.current
+          savingRef.current = uid
           await api.rental.saveCart(itemsRef.current, uid).catch(() => {})
         }
       } finally {
-        savingRef.current = false
+        savingRef.current = null
       }
     })
   }, [])
 
   const sync = useCallback(async () => {
     const uid = userIdRef.current
-    if (!uid || syncingRef.current) return
+    if (!uid || syncingRef.current || savingRef.current === uid || dirtyRef.current) return
     syncingRef.current = true
     const targetKey = keyRef.current
     const startVersion = versionRef.current
     try {
       const data = await api.rental.getCart(uid)
-      if (userIdRef.current !== uid || versionRef.current !== startVersion) return
+      if (userIdRef.current !== uid || versionRef.current !== startVersion || savingRef.current === uid || dirtyRef.current) return
       let next = normalize(data?.items)
       const pendingGuest = read(GUEST_KEY)
       if (pendingGuest.length) {
         next = mergeItems(next, pendingGuest)
         await api.rental.saveCart(next, uid)
+        if (userIdRef.current !== uid || versionRef.current !== startVersion || savingRef.current === uid || dirtyRef.current) return
         write(GUEST_KEY, [])
       }
       itemsRef.current = next
@@ -118,6 +121,7 @@ export function useCart(userId = null) {
       // sem conexão: mantém o cache local da conta e o carrinho de visitante para tentar de novo
     } finally {
       syncingRef.current = false
+      if (userIdRef.current === uid) setSynced(true)
     }
   }, [])
 
@@ -128,8 +132,10 @@ export function useCart(userId = null) {
     keyRef.current = key
     userIdRef.current = userId
     versionRef.current += 1
+    setSynced(!userId)
 
     if (prevKey !== key) {
+      dirtyRef.current = false
       let next = read(key)
       if (prevKey === GUEST_KEY && key !== GUEST_KEY) {
         const guest = itemsRef.current.length ? itemsRef.current : read(GUEST_KEY)
@@ -201,7 +207,7 @@ export function useCart(userId = null) {
   const clear = useCallback(() => update(() => []), [update])
   const has = useCallback((gameId) => items.some((item) => String(item.game.id) === String(gameId)), [items])
 
-  return { items, add, remove, setDays, clear, has, sync }
+  return { items, add, remove, setDays, clear, has, sync, synced }
 }
 
 export const PAYMENT_METHODS = [
