@@ -33,7 +33,7 @@ function Shell() {
   const loc = useUserLocation()
   const [renting, setRenting] = useState(null)
   const [rentDays, setRentDays] = useState(2)
-  const cart = useCart()
+  const cart = useCart(user?.id || user?.email || null)
   const [cartOpen, setCartOpen] = useState(false)
   const [confirm, setConfirm] = useState(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
@@ -277,7 +277,10 @@ function Shell() {
         user={user}
         withYou={myRentals.length}
         cartCount={cart.items.length}
-        onCart={() => setCartOpen(true)}
+        onCart={() => {
+          cart.sync()
+          setCartOpen(true)
+        }}
         cityLabel={loc.needsChoice ? 'Escolha sua cidade' : loc.location.label}
         onLogout={() => {
           navigate('/')

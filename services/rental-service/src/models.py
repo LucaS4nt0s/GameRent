@@ -174,3 +174,48 @@ class ReviewResponse(BaseModel):
     created_at: str
 
 
+_CART_GAME_FIELDS = (
+    "id",
+    "title",
+    "category",
+    "price_per_day",
+    "owner_id",
+    "owner_name",
+    "image_url",
+    "status",
+    "distance_km",
+    "city",
+    "uf",
+)
+
+
+class CartItemPayload(BaseModel):
+    game: dict
+    days: int = Field(..., ge=1, le=30)
+
+    @field_validator("game")
+    @classmethod
+    def _valid_game(cls, v: dict) -> dict:
+        if not isinstance(v, dict) or v.get("id") is None:
+            raise ValueError("Item do carrinho deve conter game.id.")
+        return {k: v[k] for k in _CART_GAME_FIELDS if k in v}
+
+
+class CartUpdateRequest(BaseModel):
+    items: List[CartItemPayload] = Field(default_factory=list, max_length=10)
+
+    @field_validator("items")
+    @classmethod
+    def _no_duplicate_games(cls, v: List[CartItemPayload]) -> List[CartItemPayload]:
+        ids = [str(item.game.get("id")) for item in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError("O carrinho não pode conter game_id duplicado.")
+        return v
+
+
+class CartResponse(BaseModel):
+    user_id: str
+    items: List[CartItemPayload] = Field(default_factory=list)
+    updated_at: Optional[str] = None
+
+

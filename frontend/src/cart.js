@@ -1,14 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { api } from './api.js'
 
 /*
- * Carrinho multi-jogos do Jogaí, guardado no navegador (localStorage "jogai.cart").
- * Cada item: { game: { id, title, price_per_day, ... }, days }. O fechamento acontece
- * no rental-service (POST /rentals/checkout), que executa a Saga com rollback automático.
+ * Carrinho multi-jogos do Jogaí:
+ *  - Logado: sincronizado entre dispositivos no rental-service (GET/PUT /cart no DynamoDB)
+ *    com cache local por conta ("jogai.cart.<userId>").
+ *  - Visitante: guardado em "jogai.cart.guest" e transferido para a conta ao entrar.
+ * O fechamento acontece no rental-service (POST /rentals/checkout), com Saga e rollback.
  */
-const CART_KEY = 'jogai.cart'
+const CART_PREFIX = 'jogai.cart.'
+const GUEST_KEY = `${CART_PREFIX}guest`
 export const MIN_DAYS = 1
 export const MAX_DAYS = 30
 export const MAX_ITEMS = 10
+
+export function cartKey(userId) {
+  return userId ? `${CART_PREFIX}${userId}` : GUEST_KEY
+}
+
+export function mergeItems(base, incoming) {
+  const out = [...base]
+  for (const item of incoming) {
+    if (out.length >= MAX_ITEMS) break
+    if (!out.some((x) => String(x.game.id) === String(item.game.id))) out.push(item)
+  }
+  return out
+}
 
 // Só o que a tela do carrinho precisa; o preço final vem sempre do servidor
 function snapshot(game) {
@@ -22,49 +39,115 @@ export function clampDays(days) {
   return Math.min(MAX_DAYS, Math.max(MIN_DAYS, n))
 }
 
-function read() {
+function normalize(items) {
+  if (!Array.isArray(items)) return []
+  return items
+    .filter((item) => item && item.game && item.game.id !== undefined)
+    .map((item) => ({ game: item.game, days: clampDays(item.days) }))
+}
+
+function read(key) {
   try {
-    const items = JSON.parse(localStorage.getItem(CART_KEY) || '[]')
-    if (!Array.isArray(items)) return []
-    return items
-      .filter((item) => item && item.game && item.game.id !== undefined)
-      .map((item) => ({ game: item.game, days: clampDays(item.days) }))
+    return normalize(JSON.parse(localStorage.getItem(key) || '[]'))
   } catch {
     return []
   }
 }
 
-function write(items) {
+function write(key, items) {
   try {
-    localStorage.setItem(CART_KEY, JSON.stringify(items))
+    if (items.length) localStorage.setItem(key, JSON.stringify(items))
+    else localStorage.removeItem(key)
   } catch {
     // navegador sem armazenamento: o carrinho dura até recarregar a página
   }
 }
 
-export function useCart() {
-  const [items, setItems] = useState(read)
+export function useCart(userId = null) {
+  const key = cartKey(userId)
+  const [items, setItems] = useState(() => read(key))
   // Cópia síncrona do carrinho: vale mesmo com o localStorage bloqueado e entre
   // duas chamadas de add() feitas antes do React renderizar de novo
   const itemsRef = useRef(items)
+  const keyRef = useRef(key)
+  const userIdRef = useRef(userId)
+  const versionRef = useRef(0)
 
-  // Mantém várias abas do Jogaí com o mesmo carrinho
+  const sync = useCallback(async (guestToMerge = []) => {
+    const uid = userIdRef.current
+    if (!uid) return
+    const targetKey = keyRef.current
+    const startVersion = versionRef.current
+    try {
+      const data = await api.rental.getCart(uid)
+      if (userIdRef.current !== uid || versionRef.current !== startVersion) return
+      let next = normalize(data?.items)
+      if (guestToMerge.length) {
+        next = mergeItems(next, guestToMerge)
+        api.rental.saveCart(next, uid).catch(() => {})
+      }
+      itemsRef.current = next
+      write(targetKey, next)
+      setItems(next)
+    } catch {
+      // sem conexão: mantém o cache local da conta
+    }
+  }, [])
+
+  // Troca de usuário (login/logout) e carga inicial: isola por conta e sincroniza com o servidor.
+  // Se o visitante montou carrinho antes de entrar, transfere para a conta e limpa o de visitante.
   useEffect(() => {
-    const onStorage = (event) => {
-      if (event.key !== CART_KEY) return
-      const next = read()
+    const prevKey = keyRef.current
+    keyRef.current = key
+    userIdRef.current = userId
+    versionRef.current += 1
+
+    let guest = []
+    if (prevKey !== key) {
+      let next = read(key)
+      if (prevKey === GUEST_KEY && key !== GUEST_KEY) {
+        guest = itemsRef.current.length ? itemsRef.current : read(GUEST_KEY)
+        if (guest.length) {
+          next = mergeItems(next, guest)
+          write(key, next)
+          write(GUEST_KEY, [])
+        }
+      }
       itemsRef.current = next
       setItems(next)
     }
+
+    if (userId) sync(guest)
+  }, [key, userId, sync])
+
+  // Mantém várias abas e dispositivos do mesmo usuário em sincronia
+  useEffect(() => {
+    const onStorage = (event) => {
+      if (event.key !== key) return
+      const next = read(key)
+      itemsRef.current = next
+      setItems(next)
+    }
+    const onFocus = () => {
+      if (!document.hidden && userIdRef.current) sync()
+    }
     window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
-  }, [])
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onFocus)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onFocus)
+    }
+  }, [key, sync])
 
   const update = useCallback((fn) => {
+    versionRef.current += 1
     const next = fn(itemsRef.current)
     itemsRef.current = next
-    write(next)
+    write(keyRef.current, next)
     setItems(next)
+    if (userIdRef.current) api.rental.saveCart(next, userIdRef.current).catch(() => {})
   }, [])
 
   // Devolve '' quando entrou no carrinho, ou o motivo de não ter entrado
@@ -88,7 +171,7 @@ export function useCart() {
   const clear = useCallback(() => update(() => []), [update])
   const has = useCallback((gameId) => items.some((item) => String(item.game.id) === String(gameId)), [items])
 
-  return { items, add, remove, setDays, clear, has }
+  return { items, add, remove, setDays, clear, has, sync }
 }
 
 export const PAYMENT_METHODS = [
