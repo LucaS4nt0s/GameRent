@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import socket
@@ -1035,7 +1036,7 @@ async def checkout_cart_saga(
             "completed_at": datetime.now(timezone.utc).isoformat(),
         }
     )
-    _delete_cart(user.sub if user is not None else renter_email.lower())
+    await asyncio.to_thread(_delete_cart, user.sub if user is not None else renter_email.lower())
     response.headers["X-Lamport-Clock"] = str(clock)
     logger.info(f"[SAGA={saga_id}] [LAMPORT={clock}] Checkout concluído com {len(created_rentals)} locação(ões), total=R$ {total_price:.2f}")
     return SagaResponse(**{**saga_record, "rentals": created_rentals})

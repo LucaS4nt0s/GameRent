@@ -136,6 +136,7 @@ export function useCart(userId = null) {
 
     if (prevKey !== key) {
       dirtyRef.current = false
+      if (prevKey !== GUEST_KEY) write(prevKey, [])
       let next = read(key)
       if (prevKey === GUEST_KEY && key !== GUEST_KEY) {
         const guest = itemsRef.current.length ? itemsRef.current : read(GUEST_KEY)
