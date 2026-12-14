@@ -26,12 +26,26 @@ def test_cart_isolated_per_user_and_synced():
     assert len(client.get("/cart?user_id=alice@test.com").json()["items"]) == 1
     assert client.get("/cart?user_id=bob@test.com").json()["items"] == []
 
-    # Duplicado é rejeitado
+    # Duplicado e campos inválidos/gigantes são rejeitados
     assert client.put("/cart?user_id=alice@test.com", json={"items": [item, item]}).status_code == 422
+    assert client.put("/cart?user_id=alice@test.com", json={"items": [{"game": {"id": 1, "title": "x" * 250}, "days": 2}]}).status_code == 422
+    assert client.put("/cart?user_id=alice@test.com", json={"items": [{"game": {"id": 1, "title": "<script>x</script>"}, "days": 2}]}).status_code == 422
 
     # Limpar carrinho
     assert client.put("/cart?user_id=alice@test.com", json={"items": []}).json()["items"] == []
     assert client.get("/cart?user_id=alice@test.com").json()["items"] == []
+
+
+def test_clear_cart_propagates_dynamodb_error(monkeypatch):
+    rental_app.CARTS_DB.clear()
+    rental_app.CARTS_DB["alice@test.com"] = {"user_id": "alice@test.com", "items": [{"game": {"id": 1}, "days": 2}], "updated_at": None}
+    monkeypatch.setenv("USE_DYNAMODB", "true")
+    monkeypatch.setattr(type(rental_app.repository), "carts_table", property(lambda self: object()))
+    monkeypatch.setattr(rental_app.repository, "delete_cart", lambda uid: (_ for _ in ()).throw(RuntimeError("ddb down")))
+
+    client = TestClient(rental_app.app, raise_server_exceptions=False)
+    assert client.put("/cart?user_id=alice@test.com", json={"items": []}).status_code == 500
+    assert "alice@test.com" in rental_app.CARTS_DB
 
 
 def test_cart_uses_authenticated_sub_over_query():

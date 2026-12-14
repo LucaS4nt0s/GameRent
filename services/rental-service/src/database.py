@@ -142,34 +142,38 @@ class RentalsRepository:
     def connected(self) -> bool:
         return self.table is not None
 
+    def _ensure_table(self, table_name: str, pk_name: str):
+        """Obtém ou cria uma tabela DynamoDB simples (PK string, PAY_PER_REQUEST)."""
+        try:
+            ddb = self._build_resource()
+            try:
+                if table_name in [t.name for t in ddb.tables.all()]:
+                    tbl = ddb.Table(table_name)
+                else:
+                    tbl = ddb.create_table(
+                        TableName=table_name,
+                        KeySchema=[{"AttributeName": pk_name, "KeyType": "HASH"}],
+                        AttributeDefinitions=[{"AttributeName": pk_name, "AttributeType": "S"}],
+                        BillingMode="PAY_PER_REQUEST",
+                    )
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") == "ResourceInUseException":
+                    tbl = ddb.Table(table_name)
+                else:
+                    raise
+            tbl.wait_until_exists()
+            return tbl
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Tabela {table_name} indisponível: {exc}")
+            return None
+
     @property
     def sagas_table(self):
         """Tabela DynamoDB de Sagas (gamerent_sagas, lazy). ``None`` se indisponível."""
         if not self._enabled or not self.connected:
             return None
         if self._sagas_table is None:
-            try:
-                ddb = self._build_resource()
-                try:
-                    if SAGAS_TABLE_NAME in [t.name for t in ddb.tables.all()]:
-                        tbl = ddb.Table(SAGAS_TABLE_NAME)
-                    else:
-                        tbl = ddb.create_table(
-                            TableName=SAGAS_TABLE_NAME,
-                            KeySchema=[{"AttributeName": "saga_id", "KeyType": "HASH"}],
-                            AttributeDefinitions=[{"AttributeName": "saga_id", "AttributeType": "S"}],
-                            BillingMode="PAY_PER_REQUEST",
-                        )
-                except ClientError as exc:
-                    if exc.response.get("Error", {}).get("Code") == "ResourceInUseException":
-                        tbl = ddb.Table(SAGAS_TABLE_NAME)
-                    else:
-                        raise
-                tbl.wait_until_exists()
-                self._sagas_table = tbl
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Tabela de sagas {SAGAS_TABLE_NAME} indisponível: {exc}")
-                self._sagas_table = None
+            self._sagas_table = self._ensure_table(SAGAS_TABLE_NAME, "saga_id")
         return self._sagas_table
 
     @property
@@ -178,28 +182,7 @@ class RentalsRepository:
         if not self._enabled or not self.connected:
             return None
         if self._carts_table is None:
-            try:
-                ddb = self._build_resource()
-                try:
-                    if CARTS_TABLE_NAME in [t.name for t in ddb.tables.all()]:
-                        tbl = ddb.Table(CARTS_TABLE_NAME)
-                    else:
-                        tbl = ddb.create_table(
-                            TableName=CARTS_TABLE_NAME,
-                            KeySchema=[{"AttributeName": "user_id", "KeyType": "HASH"}],
-                            AttributeDefinitions=[{"AttributeName": "user_id", "AttributeType": "S"}],
-                            BillingMode="PAY_PER_REQUEST",
-                        )
-                except ClientError as exc:
-                    if exc.response.get("Error", {}).get("Code") == "ResourceInUseException":
-                        tbl = ddb.Table(CARTS_TABLE_NAME)
-                    else:
-                        raise
-                tbl.wait_until_exists()
-                self._carts_table = tbl
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Tabela de carrinhos {CARTS_TABLE_NAME} indisponível: {exc}")
-                self._carts_table = None
+            self._carts_table = self._ensure_table(CARTS_TABLE_NAME, "user_id")
         return self._carts_table
 
     def _build_resource(self):

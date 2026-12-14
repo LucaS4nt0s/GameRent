@@ -72,52 +72,78 @@ export function useCart(userId = null) {
   const keyRef = useRef(key)
   const userIdRef = useRef(userId)
   const versionRef = useRef(0)
+  const savingRef = useRef(false)
+  const dirtyRef = useRef(false)
+  const syncingRef = useRef(false)
 
-  const sync = useCallback(async (guestToMerge = []) => {
+  // Serializa e agrupa PUTs no mesmo tick: evita race condition de PUT antigo sobrescrever novo
+  const flushSave = useCallback(() => {
+    if (!userIdRef.current) return
+    dirtyRef.current = true
+    if (savingRef.current) return
+    savingRef.current = true
+    queueMicrotask(async () => {
+      try {
+        while (dirtyRef.current && userIdRef.current) {
+          dirtyRef.current = false
+          const uid = userIdRef.current
+          await api.rental.saveCart(itemsRef.current, uid).catch(() => {})
+        }
+      } finally {
+        savingRef.current = false
+      }
+    })
+  }, [])
+
+  const sync = useCallback(async () => {
     const uid = userIdRef.current
-    if (!uid) return
+    if (!uid || syncingRef.current) return
+    syncingRef.current = true
     const targetKey = keyRef.current
     const startVersion = versionRef.current
     try {
       const data = await api.rental.getCart(uid)
       if (userIdRef.current !== uid || versionRef.current !== startVersion) return
       let next = normalize(data?.items)
-      if (guestToMerge.length) {
-        next = mergeItems(next, guestToMerge)
-        api.rental.saveCart(next, uid).catch(() => {})
+      const pendingGuest = read(GUEST_KEY)
+      if (pendingGuest.length) {
+        next = mergeItems(next, pendingGuest)
+        await api.rental.saveCart(next, uid)
+        write(GUEST_KEY, [])
       }
       itemsRef.current = next
       write(targetKey, next)
       setItems(next)
     } catch {
-      // sem conexão: mantém o cache local da conta
+      // sem conexão: mantém o cache local da conta e o carrinho de visitante para tentar de novo
+    } finally {
+      syncingRef.current = false
     }
   }, [])
 
   // Troca de usuário (login/logout) e carga inicial: isola por conta e sincroniza com o servidor.
-  // Se o visitante montou carrinho antes de entrar, transfere para a conta e limpa o de visitante.
+  // Se o visitante montou carrinho antes de entrar, transfere para a conta após o servidor confirmar.
   useEffect(() => {
     const prevKey = keyRef.current
     keyRef.current = key
     userIdRef.current = userId
     versionRef.current += 1
 
-    let guest = []
     if (prevKey !== key) {
       let next = read(key)
       if (prevKey === GUEST_KEY && key !== GUEST_KEY) {
-        guest = itemsRef.current.length ? itemsRef.current : read(GUEST_KEY)
+        const guest = itemsRef.current.length ? itemsRef.current : read(GUEST_KEY)
         if (guest.length) {
           next = mergeItems(next, guest)
           write(key, next)
-          write(GUEST_KEY, [])
+          write(GUEST_KEY, guest)
         }
       }
       itemsRef.current = next
       setItems(next)
     }
 
-    if (userId) sync(guest)
+    if (userId) sync()
   }, [key, userId, sync])
 
   // Mantém várias abas e dispositivos do mesmo usuário em sincronia
@@ -141,14 +167,18 @@ export function useCart(userId = null) {
     }
   }, [key, sync])
 
-  const update = useCallback((fn) => {
-    versionRef.current += 1
-    const next = fn(itemsRef.current)
-    itemsRef.current = next
-    write(keyRef.current, next)
-    setItems(next)
-    if (userIdRef.current) api.rental.saveCart(next, userIdRef.current).catch(() => {})
-  }, [])
+  const update = useCallback(
+    (fn) => {
+      versionRef.current += 1
+      const next = fn(itemsRef.current)
+      itemsRef.current = next
+      write(keyRef.current, next)
+      if (userIdRef.current) write(GUEST_KEY, [])
+      setItems(next)
+      flushSave()
+    },
+    [flushSave]
+  )
 
   // Devolve '' quando entrou no carrinho, ou o motivo de não ter entrado
   const add = useCallback(

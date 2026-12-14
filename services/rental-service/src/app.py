@@ -281,7 +281,7 @@ def _get_cart(user_id: str) -> dict:
 def _save_cart(user_id: str, items: list[dict]) -> dict:
     updated_at = datetime.now(timezone.utc).isoformat()
     if not items:
-        _delete_cart(user_id)
+        _delete_cart(user_id, strict=True)
         return {"user_id": user_id, "items": [], "updated_at": updated_at}
     if repository.carts_table is not None:
         try:
@@ -296,12 +296,14 @@ def _save_cart(user_id: str, items: list[dict]) -> dict:
     return dict(record)
 
 
-def _delete_cart(user_id: str) -> None:
+def _delete_cart(user_id: str, *, strict: bool = False) -> None:
     if repository.carts_table is not None:
         try:
             repository.delete_cart(user_id)
         except Exception as exc:
             logger.warning(f"Falha ao limpar carrinho de {_log_safe(user_id)} no DynamoDB: {exc}")
+            if strict and os.getenv("USE_DYNAMODB", "").lower() in ("1", "true", "yes"):
+                raise
     with _cart_lock:
         CARTS_DB.pop(user_id, None)
 
