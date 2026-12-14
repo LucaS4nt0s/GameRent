@@ -41,6 +41,21 @@ if [ -z "${CORS_ORIGINS:-}" ] || [ "$CORS_ORIGINS" = "*" ]; then
   exit 1
 fi
 
+if command -v aws >/dev/null 2>&1; then
+  echo "==> Garantindo tabelas DynamoDB (gamerent_sagas e gamerent_carts)"
+  for spec in "${SAGAS_TABLE_NAME:-gamerent_sagas}:saga_id" "${CARTS_TABLE_NAME:-gamerent_carts}:user_id"; do
+    tbl="${spec%%:*}"
+    pk="${spec##*:}"
+    if ! aws dynamodb describe-table --region "$AWS_REGION" --table-name "$tbl" >/dev/null 2>&1; then
+      aws dynamodb create-table --region "$AWS_REGION" --table-name "$tbl" \
+        --attribute-definitions "AttributeName=$pk,AttributeType=S" \
+        --key-schema "AttributeName=$pk,KeyType=HASH" \
+        --billing-mode PAY_PER_REQUEST >/dev/null
+      aws dynamodb wait table-exists --region "$AWS_REGION" --table-name "$tbl"
+    fi
+  done
+fi
+
 echo "==> Construindo e subindo os containers"
 "${COMPOSE[@]}" up -d --build --remove-orphans
 

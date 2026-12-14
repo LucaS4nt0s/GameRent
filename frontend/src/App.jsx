@@ -33,7 +33,7 @@ function Shell() {
   const loc = useUserLocation()
   const [renting, setRenting] = useState(null)
   const [rentDays, setRentDays] = useState(2)
-  const cart = useCart()
+  const cart = useCart(user?.id || user?.email || null)
   const [cartOpen, setCartOpen] = useState(false)
   const [confirm, setConfirm] = useState(null)
   const [confirmBusy, setConfirmBusy] = useState(false)
@@ -127,10 +127,10 @@ function Shell() {
 
   // Anúncios do próprio usuário não ficam no carrinho (ex.: montou o carrinho antes de entrar)
   useEffect(() => {
-    if (!user) return
+    if (!user || !cart.synced) return
     cart.items.filter((item) => isOwner(item.game, user)).forEach((item) => cart.remove(item.game.id))
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, cart.items])
+  }, [user, cart.synced, cart.items])
 
   // Sem login, guarda o jogo (e os dias escolhidos) e manda para entrar ou criar conta
   function askLogin(game, days) {
@@ -277,7 +277,10 @@ function Shell() {
         user={user}
         withYou={myRentals.length}
         cartCount={cart.items.length}
-        onCart={() => setCartOpen(true)}
+        onCart={() => {
+          cart.sync()
+          setCartOpen(true)
+        }}
         cityLabel={loc.needsChoice ? 'Escolha sua cidade' : loc.location.label}
         onLogout={() => {
           navigate('/')
